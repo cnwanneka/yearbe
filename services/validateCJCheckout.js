@@ -1,86 +1,76 @@
 
+"use strict";
+
 const pool = require("../database/db");
 const { cjRequest } = require("./cjApi");
 const { getProductQuote } = require("./cjPricing");
 
 const MAX_ITEMS = 5;
 const ORIGIN = "CN";
+const SYNCHRONISATION_LOCK_KEY = 81001;
+const CJ_REQUEST_PAUSE_MS = 1500;
+const INVENTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const COST_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 
 const SUPPORTED_DESTINATIONS = [
   "GB", "US", "CA", "AU",
   "DE", "FR", "NG", "IN", "ZA"
 ];
 
-const sleep = ms =>
-  new Promise(resolve => setTimeout(resolve, ms));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 class CheckoutValidationError extends Error {
   constructor(message, status = 422) {
     super(message);
+    this.name = "CheckoutValidationError";
     this.status = status;
   }
 }
 
 function positiveNumber(value) {
-  if (
-    value == null ||
-    value === "" ||
-    !["number", "string"].includes(typeof value)
-  ) {
+  if (value == null || value === "" ||
+      !["number", "string"].includes(typeof value)) {
     return null;
   }
-
-  const number = Number(value);
-
-  return Number.isFinite(number) && number > 0
-    ? number
-    : null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 function sufficientStock(value, quantity) {
-  if (
-    value == null ||
-    value === "" ||
-    !["number", "string"].includes(typeof value)
-  ) {
+  if (value == null || value === "" ||
+      !["number", "string"].includes(typeof value)) {
     return false;
   }
-
-  const number = Number(value);
-
-  return (
-    Number.isSafeInteger(number) &&
-    number >= quantity
-  );
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= quantity;
 }
 
+function recentTimestamp(value, maxAgeMs, now) {
+  if (!value) return false;
+  const time = new Date(value).getTime();
+  return Number.isFinite(time) && time <= now && now - time <= maxAgeMs;
+}
 
-// Determine the safest available stock source
 function getInventoryDecision(warehouses, quantity) {
+  if (!Array.isArray(warehouses)) return null;
 
-  if (!Array.isArray(warehouses)) {
-    return null;
-  }
-
-  // Only consider inventory in the selected origin
-  const originWarehouses = warehouses.filter(
-    warehouse =>
-      warehouse?.countryCode === ORIGIN
+  const originWarehouses = warehouses.filter(row =>
+    typeof row?.countryCode === "string" &&
+    row.countryCode.trim().toUpperCase() === ORIGIN
   );
 
-  // Priority 1: Verified CJ warehouse inventory
-  const cjWarehouse = originWarehouses.find(
-    warehouse =>
-      String(warehouse.verifiedWarehouse) === "1" &&
-      sufficientStock(
-        warehouse.cjInventory,
-        quantity
-      ) &&
-      sufficientStock(
-        warehouse.totalInventory,
-        quantity
-      )
-  );
+  // Never infer warehouse availability from totalInventory.
+  const cjWarehouse = originWarehouses.find(row => {
+    if (String(row.verifiedWarehouse) !== "1" ||
+        !sufficientStock(row.cjInventory, quantity)) {
+      return false;
+    }
+
+    const subStocks = Array.isArray(row.stock) ? row.stock : [];
+    return subStocks.length === 0 || subStocks.some(sub =>
+      sufficientStock(sub?.inventory, quantity)
+    );
+  });
 
   if (cjWarehouse) {
     return {
@@ -89,159 +79,130 @@ function getInventoryDecision(warehouses, quantity) {
       verifiedWarehouse: 1,
       requiresProcurement: false,
       conditional: false,
-      processingTimeDays: {
-        min: 1,
-        max: 2
-      },
+      processingTimeDays: { min: 1, max: 2 },
       procurementWarning: null
     };
   }
 
-  // Priority 2: Verified factory inventory
-  const verifiedFactory = originWarehouses.find(
-    warehouse =>
-      String(warehouse.verifiedWarehouse) === "1" &&
-      sufficientStock(
-        warehouse.factoryInventory,
-        quantity
-      ) &&
-      sufficientStock(
-        warehouse.totalInventory,
-        quantity
-      )
+  // Factory stock never proves that the supplier will fulfil an order.
+  const factory = originWarehouses.find(row =>
+    ["1", "2"].includes(String(row.verifiedWarehouse)) &&
+    sufficientStock(row.factoryInventory, quantity)
   );
 
-  if (verifiedFactory) {
-    return {
-      stockSource: "factory",
-      inventoryVerified: true,
-      verifiedWarehouse: 1,
-      requiresProcurement: true,
-      conditional: true,
-      processingTimeDays: {
-        min: 3,
-        max: 5
-      },
-      procurementWarning:
-        "Product requires supplier procurement. " +
-        "Estimated processing time is 3-5 days " +
-        "before shipping. Availability is not guaranteed."
-    };
-  }
+  if (factory) {
+    const status = Number(factory.verifiedWarehouse);
 
-  // Priority 3: Factory inventory awaiting verification
-  // Development preview only
-  const unverifiedFactory = originWarehouses.find(
-    warehouse =>
-      String(warehouse.verifiedWarehouse) === "2" &&
-      sufficientStock(
-        warehouse.factoryInventory,
-        quantity
-      ) &&
-      sufficientStock(
-        warehouse.totalInventory,
-        quantity
-      )
-  );
-
-  if (unverifiedFactory) {
     return {
       stockSource: "factory",
       inventoryVerified: false,
-      verifiedWarehouse: 2,
+      verifiedWarehouse: status,
       requiresProcurement: true,
       conditional: true,
-      processingTimeDays: {
-        min: 3,
-        max: 5
-      },
+      processingTimeDays: { min: 3, max: 5 },
       procurementWarning:
-        "Factory inventory is awaiting verification. " +
-        "Supplier procurement is required. " +
-        "Estimated processing time is 3-5 days " +
-        "before shipping and may be longer. " +
-        "Availability is not guaranteed. " +
+        "Factory inventory is a supplier-reported sourcing indication, " +
+        "not reserved or independently confirmed. " +
+        "Supplier procurement is required and processing may take " +
+        "3-5 days or longer. Availability is not guaranteed. " +
         "Payment remains disabled."
     };
   }
 
-  // Unknown or insufficient eligible inventory
   return null;
 }
 
+function quotePence(quote, variant, quantity, destination, method, stock) {
+  const mode = stock.stockSource === "cj_warehouse"
+    ? "warehouse_candidate"
+    : "factory_procurement_preview";
 
-async function validateCJCheckout({
-  items,
-  destination,
-  postcode = ""
-} = {}) {
-
-  // Validate the incoming basket
   if (
-    !Array.isArray(items) ||
-    items.length === 0 ||
-    items.length > MAX_ITEMS
+    !quote ||
+    quote.readOnly !== true ||
+    quote.previewOnly !== true ||
+    quote.quoteStatus !== "provisional" ||
+    quote.readyForPayment !== false ||
+    quote.paymentAllowed !== false ||
+    quote.inventoryReserved !== false ||
+    quote.stripePaymentIntentCreated !== false ||
+    quote.supplierOrderCreated !== false ||
+    quote.finalRetailTaxVerified !== false ||
+    quote.shippingAndImportFeesVerified !== false ||
+    quote.finalCustomerPayablePence !== null ||
+    quote.supplierAvailabilityConfirmed !== false ||
+    quote.dispatchOriginConfirmed !== false ||
+    quote.sku !== variant.sku ||
+    quote.quantity !== quantity ||
+    quote.origin !== ORIGIN ||
+    quote.destination !== destination ||
+    quote.currency !== "GBP" ||
+    quote.shippingMethod !== method ||
+    quote.fulfilmentMode !== mode ||
+    quote.requiresProcurement !== stock.requiresProcurement ||
+    quote.warehouseStockCandidate !== (mode === "warehouse_candidate") ||
+    (mode === "factory_procurement_preview" && quote.factoryStockCandidate !== true) ||
+    typeof quote.sellingPriceGBP !== "string" ||
+    !/^(0|[1-9]\d*)\.\d{2}$/.test(quote.sellingPriceGBP)
   ) {
     throw new CheckoutValidationError(
-      `Basket must contain between 1 and ${MAX_ITEMS} items`,
-      400
+      "Supplier stock or pricing evidence changed. Refresh inventory and revalidate the basket.",
+      409
+    );
+  }
+
+  const pennies = Number(quote.sellingPriceGBP.replace(".", ""));
+
+  if (!Number.isSafeInteger(pennies) || pennies <= 0) {
+    throw new CheckoutValidationError("Invalid provisional selling price", 422);
+  }
+
+  return pennies;
+}
+
+async function validateCJCheckout({ items, destination, postcode = "" } = {}) {
+  if (!Array.isArray(items) || items.length < 1 || items.length > MAX_ITEMS) {
+    throw new CheckoutValidationError(
+      `Basket must contain between 1 and ${MAX_ITEMS} items`, 400
     );
   }
 
   if (!SUPPORTED_DESTINATIONS.includes(destination)) {
-    throw new CheckoutValidationError(
-      "Invalid delivery country",
-      400
-    );
+    throw new CheckoutValidationError("Invalid delivery country", 400);
   }
 
-  if (
-    typeof postcode !== "string" ||
-    postcode.length > 20 ||
-    !/^[A-Za-z0-9 -]*$/.test(postcode)
-  ) {
-    throw new CheckoutValidationError(
-      "Invalid delivery postcode",
-      400
-    );
+  if (typeof postcode !== "string" || postcode.length > 20 ||
+      !/^[A-Za-z0-9 -]*$/.test(postcode)) {
+    throw new CheckoutValidationError("Invalid delivery postcode", 400);
   }
 
   postcode = postcode.trim();
 
   if (destination === "GB" && !postcode) {
-    throw new CheckoutValidationError(
-      "A UK delivery postcode is required",
-      400
-    );
+    throw new CheckoutValidationError("A UK delivery postcode is required", 400);
   }
 
   const seenVariants = new Set();
 
   for (const item of items) {
-
     if (
       !item ||
-      !Number.isInteger(item.variantId) ||
+      !Number.isSafeInteger(item.variantId) ||
       item.variantId < 1 ||
       item.variantId > 2147483647 ||
-      !Number.isInteger(item.quantity) ||
+      !Number.isSafeInteger(item.quantity) ||
       item.quantity < 1 ||
       item.quantity > 20 ||
       typeof item.shippingMethod !== "string" ||
       !item.shippingMethod.trim() ||
       item.shippingMethod.length > 120
     ) {
-      throw new CheckoutValidationError(
-        "Invalid basket item",
-        400
-      );
+      throw new CheckoutValidationError("Invalid basket item", 400);
     }
 
-    // Prevent duplicate lines bypassing stock checks
     if (seenVariants.has(item.variantId)) {
       throw new CheckoutValidationError(
-        "Duplicate variant. Combine quantities before validation.",
-        400
+        "Duplicate variant. Combine quantities before validation.", 400
       );
     }
 
@@ -249,36 +210,34 @@ async function validateCJCheckout({
   }
 
   let lockClient;
+  let advisoryLockHeld = false;
+  let destroyConnection = false;
 
   try {
-
-    // Prevent overlap with scheduled CJ synchronisation
     lockClient = await pool.connect();
 
     const lock = await lockClient.query(
-      "SELECT pg_try_advisory_lock(81001) AS locked"
+      "SELECT pg_try_advisory_lock($1) AS locked",
+      [SYNCHRONISATION_LOCK_KEY]
     );
 
-    if (!lock.rows[0].locked) {
+    advisoryLockHeld = lock?.rows?.[0]?.locked === true;
+
+    if (!advisoryLockHeld) {
       throw new CheckoutValidationError(
-        "Product synchronisation is running. Please try again later.",
-        503
+        "Product synchronisation is running. Please try again later.", 503
       );
     }
 
     const validatedItems = [];
-
     let totalPence = 0;
 
     for (const item of items) {
+      const { variantId, quantity, shippingMethod } = item;
+      const requestedMethod = shippingMethod.trim();
 
-      const {
-        variantId,
-        quantity,
-        shippingMethod
-      } = item;
-
-      // Retrieve trusted product data from PostgreSQL
+      // Product identity and cost are loaded from PostgreSQL.
+      // Browser-supplied prices, names and stock flags are ignored.
       const result = await lockClient.query(`
         SELECT
           v.id,
@@ -298,55 +257,31 @@ async function validateCJCheckout({
       `, [variantId]);
 
       if (result.rows.length !== 1) {
-        throw new CheckoutValidationError(
-          "Product variant not found"
-        );
+        throw new CheckoutValidationError("Product variant not found");
       }
 
       const variant = result.rows[0];
 
-      console.log("Validating:", variant.name);
-
-      if (!variant.sku) {
-        throw new CheckoutValidationError(
-          "Product SKU unavailable"
-        );
+      if (!variant.sku || !variant.cj_variant_id || !variant.cj_product_id) {
+        throw new CheckoutValidationError("Product identity is unavailable");
       }
-
-      // Reject invalid or outdated stored timestamps
-      const stockTime =
-        new Date(variant.stock_checked_at).getTime();
-
-      const costTime =
-        new Date(variant.cost_gbp_updated_at).getTime();
 
       const now = Date.now();
 
-      if (
-        !variant.stock_checked_at ||
-        !Number.isFinite(stockTime) ||
-        stockTime > now ||
-        now - stockTime > 24 * 60 * 60 * 1000
-      ) {
-        throw new CheckoutValidationError(
-          "Inventory needs refreshing"
-        );
+      if (!recentTimestamp(
+        variant.stock_checked_at, INVENTORY_MAX_AGE_MS, now
+      )) {
+        throw new CheckoutValidationError("Inventory needs refreshing");
       }
 
-      if (
-        !variant.cost_gbp_updated_at ||
-        !Number.isFinite(costTime) ||
-        costTime > now ||
-        now - costTime > 72 * 60 * 60 * 1000
-      ) {
-        throw new CheckoutValidationError(
-          "GBP costs need refreshing"
-        );
+      if (!recentTimestamp(
+        variant.cost_gbp_updated_at, COST_MAX_AGE_MS, now
+      )) {
+        throw new CheckoutValidationError("GBP costs need refreshing");
       }
 
-      const variantTime = new Date(
-        variant.variants_synced_at
-      ).getTime();
+      const variantTime = new Date(variant.variants_synced_at).getTime();
+      const costTime = new Date(variant.cost_gbp_updated_at).getTime();
 
       if (
         !variant.variants_synced_at ||
@@ -359,28 +294,20 @@ async function validateCJCheckout({
         );
       }
 
-      // Verify the product directly with CJ
+      // Recheck product and supplier pricing directly with CJ.
       let details;
 
       try {
-
         details = await cjRequest(
-          `/product/query?pid=${encodeURIComponent(
-            variant.cj_product_id
-          )}`
+          `/product/query?pid=${encodeURIComponent(variant.cj_product_id)}`
         );
-
       } catch (error) {
-
         const productNotFound =
-          error.stage === "request" &&
+          error?.stage === "request" &&
           String(error.cjCode) === "1602001" &&
           (
             error.kind === "api" ||
-            (
-              error.kind === "http" &&
-              error.httpStatus === 404
-            )
+            (error.kind === "http" && error.httpStatus === 404)
           );
 
         if (productNotFound) {
@@ -394,35 +321,26 @@ async function validateCJCheckout({
 
       if (
         !details?.pid ||
-        String(details.pid) !==
-          String(variant.cj_product_id) ||
+        String(details.pid) !== String(variant.cj_product_id) ||
         !Array.isArray(details.variants)
       ) {
-        throw new Error("Invalid CJ product response");
+        throw new CheckoutValidationError(
+          "CJ product response is unavailable"
+        );
       }
 
-      const matchingVariants =
-        details.variants.filter(option =>
-          String(option.vid) ===
-          String(variant.cj_variant_id)
-        );
+      const matches = details.variants.filter(option =>
+        String(option.vid) === String(variant.cj_variant_id)
+      );
 
-      if (matchingVariants.length !== 1) {
+      if (matches.length !== 1) {
         throw new CheckoutValidationError(
           "Selected product option is unavailable"
         );
       }
 
-      const liveVariant = matchingVariants[0];
-
-      // Compare live supplier price with stored USD price
-      const livePrice = positiveNumber(
-        liveVariant.variantSellPrice
-      );
-
-      const storedPrice = positiveNumber(
-        variant.supplier_price_usd
-      );
+      const livePrice = positiveNumber(matches[0].variantSellPrice);
+      const storedPrice = positiveNumber(variant.supplier_price_usd);
 
       if (
         livePrice === null ||
@@ -434,26 +352,24 @@ async function validateCJCheckout({
         );
       }
 
-      await sleep(1500);
+      await sleep(CJ_REQUEST_PAUSE_MS);
 
-      // Retrieve live warehouse inventory
+      // Read live CJ stock separately from stored inventory snapshots.
       const stockData = await cjRequest(
-        `/product/stock/getInventoryByPid?pid=${
-          encodeURIComponent(variant.cj_product_id)
-        }`
+        `/product/stock/getInventoryByPid?pid=${encodeURIComponent(
+          variant.cj_product_id
+        )}`
       );
 
-      if (
-        !Array.isArray(stockData?.variantInventories)
-      ) {
-        throw new Error("Invalid CJ inventory response");
+      if (!Array.isArray(stockData?.variantInventories)) {
+        throw new CheckoutValidationError(
+          "CJ inventory response is unavailable"
+        );
       }
 
-      const matchingInventory =
-        stockData.variantInventories.filter(option =>
-          String(option.vid) ===
-          String(variant.cj_variant_id)
-        );
+      const matchingInventory = stockData.variantInventories.filter(option =>
+        String(option.vid) === String(variant.cj_variant_id)
+      );
 
       if (
         matchingInventory.length !== 1 ||
@@ -464,101 +380,67 @@ async function validateCJCheckout({
         );
       }
 
-      const warehouses =
-        matchingInventory[0].inventory;
-
-
-      // NEW: Support warehouse and factory inventory
-      const inventoryDecision = getInventoryDecision(
-        warehouses,
+      const stock = getInventoryDecision(
+        matchingInventory[0].inventory,
         quantity
       );
 
-      if (!inventoryDecision) {
+      if (!stock) {
         throw new CheckoutValidationError(
-          "Insufficient eligible warehouse or factory stock for " +
-          variant.name
+          `Insufficient eligible warehouse or factory stock for ${variant.name}`
         );
       }
 
-      console.log(
-        "Stock source:",
-        inventoryDecision.stockSource
-      );
+      await sleep(CJ_REQUEST_PAUSE_MS);
 
-      console.log(
-        "Inventory verified:",
-        inventoryDecision.inventoryVerified
-      );
-
-      console.log(
-        "Procurement required:",
-        inventoryDecision.requiresProcurement
-      );
-
-      if (inventoryDecision.procurementWarning) {
-        console.log(
-          inventoryDecision.procurementWarning
-        );
-      }
-
-      await sleep(1500);
-
-      // Recalculate shipping and selling price
-      // using the existing trusted pricing service
+      // Recalculate price and delivery from trusted server-side data.
       let quote;
 
       try {
-
         quote = await getProductQuote({
           sku: variant.sku,
           variantId,
           destination,
           quantity,
-          preferredMethod: shippingMethod,
+          preferredMethod: requestedMethod,
           origin: ORIGIN,
           postcode
         });
-
       } catch (error) {
-
         const safeErrors = [
           "Inventory needs refreshing",
           "GBP costs need refreshing",
           "Insufficient reported stock",
+          "No qualifying warehouse or factory stock reported for this origin",
           "No shipping options available",
           "Requested shipping method unavailable",
           "Invalid supplier cost or exchange rate"
         ];
 
         if (safeErrors.includes(error.message)) {
-          throw new CheckoutValidationError(
-            error.message
-          );
+          throw new CheckoutValidationError(error.message);
         }
 
         throw error;
       }
 
-      const pricePence = Math.round(
-        Number(quote.sellingPriceGBP) * 100
+      // Reject any mismatch between the live inventory check
+      // and the pricing service's fulfilment and payment flags.
+      const pricePence = quotePence(
+        quote,
+        variant,
+        quantity,
+        destination,
+        requestedMethod,
+        stock
       );
-
-      if (
-        !Number.isSafeInteger(pricePence) ||
-        pricePence <= 0
-      ) {
-        throw new Error("Invalid calculated price");
-      }
 
       totalPence += pricePence;
 
       if (!Number.isSafeInteger(totalPence)) {
-        throw new Error("Invalid basket total");
+        throw new CheckoutValidationError("Invalid basket total");
       }
 
-
-      // NEW: Include stock source and processing information
       validatedItems.push({
         variantId,
         title: variant.name,
@@ -570,47 +452,30 @@ async function validateCJCheckout({
         transitTime: quote.transitTime || null,
         totalGBP: (pricePence / 100).toFixed(2),
 
-        stockSource:
-          inventoryDecision.stockSource,
+        stockSource: stock.stockSource,
+        inventoryVerified: stock.inventoryVerified,
+        verifiedWarehouse: stock.verifiedWarehouse,
+        requiresProcurement: stock.requiresProcurement,
+        conditional: stock.conditional,
+        processingTimeDays: stock.processingTimeDays,
+        procurementWarning: stock.procurementWarning,
 
-        inventoryVerified:
-          inventoryDecision.inventoryVerified,
-
-        verifiedWarehouse:
-          inventoryDecision.verifiedWarehouse,
-
-        requiresProcurement:
-          inventoryDecision.requiresProcurement,
-
-        conditional:
-          inventoryDecision.conditional,
-
-        processingTimeDays:
-          inventoryDecision.processingTimeDays,
-
-        procurementWarning:
-          inventoryDecision.procurementWarning
+        fulfilmentMode: quote.fulfilmentMode,
+        quoteStatus: "provisional",
+        supplierAvailabilityConfirmed: false,
+        inventoryReserved: false,
+        dispatchOriginConfirmed: false,
+        paymentAllowed: false
       });
 
-      console.log(
-        inventoryDecision.conditional
-          ? "Conditional preview validation passed:"
-          : "Preview validation passed:",
-        variant.name
-      );
-
-      await sleep(1500);
+      await sleep(CJ_REQUEST_PAUSE_MS);
     }
 
-
-    // Check whether any basket item requires procurement
     const requiresProcurement = validatedItems.some(
       item => item.requiresProcurement
     );
 
-    const conditional = validatedItems.some(
-      item => item.conditional
-    );
+    const conditional = validatedItems.some(item => item.conditional);
 
     const warnings = validatedItems
       .filter(item => item.procurementWarning)
@@ -620,13 +485,21 @@ async function validateCJCheckout({
         message: item.procurementWarning
       }));
 
-
     return {
       success: true,
       validated: true,
       previewOnly: true,
-      paymentAllowed: false,
 
+      // These values always remain blocked.
+      paymentAllowed: false,
+      readyForPayment: false,
+      stripePaymentIntentCreated: false,
+      supplierOrderCreated: false,
+      inventoryReserved: false,
+      finalRetailTaxVerified: false,
+      finalCustomerPayablePence: null,
+
+      quoteStatus: "provisional",
       conditional,
       requiresProcurement,
 
@@ -636,15 +509,40 @@ async function validateCJCheckout({
       warnings,
 
       totalGBP: (totalPence / 100).toFixed(2),
-      validatedAt: new Date().toISOString()
+      validatedAt: new Date().toISOString(),
+
+      blockers: [
+        "This is a provisional basket estimate, not an amount authorised for payment.",
+        "Supplier availability, actual dispatch origin, final shipping costs and import arrangements are not confirmed.",
+        "Final VAT and other applicable customer charges require separate verification.",
+        "CJ Stripe payments and supplier orders remain disabled."
+      ]
     };
 
   } finally {
-
-    // Close the lock connection
-    // and release the advisory lock
     if (lockClient) {
-      lockClient.release(true);
+      if (advisoryLockHeld) {
+        try {
+          // Advisory locks are session-scoped. Release explicitly
+          // before returning the connection to the PostgreSQL pool.
+          const result = await lockClient.query(
+            "SELECT pg_advisory_unlock($1) AS unlocked",
+            [SYNCHRONISATION_LOCK_KEY]
+          );
+
+          if (result?.rows?.[0]?.unlocked !== true) {
+            destroyConnection = true;
+          }
+        } catch (error) {
+          destroyConnection = true;
+          console.error(
+            "Unable to release CJ synchronisation lock:",
+            error.message
+          );
+        }
+      }
+
+      lockClient.release(destroyConnection);
     }
   }
 }

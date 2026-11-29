@@ -11,6 +11,8 @@ const {
 // Checkout validity: 15 minutes
 const CHECKOUT_TTL_MS = 15 * 60 * 1000;
 
+
+// Checkout error with HTTP status
 class CheckoutSessionError extends Error {
 
   constructor(message, status = 400) {
@@ -20,6 +22,7 @@ class CheckoutSessionError extends Error {
     this.status = status;
   }
 }
+
 
 // Restrict checkout sessions to development preview
 function ensurePreviewMode() {
@@ -36,6 +39,7 @@ function ensurePreviewMode() {
   }
 }
 
+
 // Store only a hash of the secret checkout token
 function hashToken(token) {
 
@@ -44,6 +48,7 @@ function hashToken(token) {
     .update(token)
     .digest("hex");
 }
+
 
 // Convert trusted decimal GBP prices into pence
 function toPence(value) {
@@ -75,6 +80,7 @@ function toPence(value) {
 
   return pence;
 }
+
 
 // Extract only permitted basket fields.
 // Ignore customer-supplied prices and payment flags.
@@ -146,6 +152,7 @@ function normaliseCheckoutRequest(body) {
   };
 }
 
+
 // Validate the checkout reference and access token
 function getCheckoutAccess(body) {
 
@@ -182,6 +189,7 @@ function getCheckoutAccess(body) {
     tokenHash: hashToken(checkoutToken)
   };
 }
+
 
 // Run existing live CJ validation
 async function validateSnapshot(request) {
@@ -284,6 +292,7 @@ async function validateSnapshot(request) {
   };
 }
 
+
 // Return safe checkout information.
 // Never expose the stored token hash.
 function formatSession(order) {
@@ -344,6 +353,7 @@ function formatSession(order) {
     createdAt: order.created_at
   };
 }
+
 
 // Create a secure CJ preview checkout
 async function createCJCheckoutSession(body) {
@@ -428,6 +438,7 @@ async function createCJCheckoutSession(body) {
   };
 }
 
+
 // Retrieve an existing secure checkout
 async function getCJCheckoutSession(body) {
 
@@ -464,6 +475,7 @@ async function getCJCheckoutSession(body) {
   return formatSession(result.rows[0]);
 }
 
+
 // Revalidate using the original server-stored basket.
 // Do not accept replacement prices or products.
 async function revalidateCJCheckoutSession(body) {
@@ -488,6 +500,13 @@ async function revalidateCJCheckoutSession(body) {
     WHERE checkout_id = $1
       AND access_token_hash = $2
 
+      AND NOT EXISTS (
+        SELECT 1
+        FROM yearbe_cj_test_payments p
+        WHERE p.checkout_id =
+          yearbe_cj_checkout_sessions.checkout_id
+      )
+
     RETURNING *
   `, [
 
@@ -495,14 +514,43 @@ async function revalidateCJCheckoutSession(body) {
 
     tokenHash
   ]);
-
   if (claimed.rows.length !== 1) {
+
+    // Check whether an authenticated checkout
+    // exists but is locked by a payment record.
+    const paymentLock = await pool.query(`
+      SELECT 1
+      FROM yearbe_cj_checkout_sessions AS c
+
+      WHERE c.checkout_id = $1
+        AND c.access_token_hash = $2
+
+        AND EXISTS (
+          SELECT 1
+          FROM yearbe_cj_test_payments AS p
+          WHERE p.checkout_id = c.checkout_id
+        )
+
+      LIMIT 1
+    `, [
+      checkoutId,
+      tokenHash
+    ]);
+
+    if (paymentLock.rowCount === 1) {
+
+      throw new CheckoutSessionError(
+        "Checkout has a payment record and cannot be revalidated",
+        409
+      );
+    }
 
     throw new CheckoutSessionError(
       "Checkout session not found",
       404
     );
   }
+
 
   const existing = claimed.rows[0];
 
@@ -535,6 +583,13 @@ async function revalidateCJCheckoutSession(body) {
       AND access_token_hash = $2
       AND revision = $8
       AND status = 'revalidation_required'
+
+      AND NOT EXISTS (
+        SELECT 1
+        FROM yearbe_cj_test_payments p
+        WHERE p.checkout_id =
+          yearbe_cj_checkout_sessions.checkout_id
+      )
 
     RETURNING *,
       (expires_at <= NOW()) AS expired
@@ -583,15 +638,126 @@ async function revalidateCJCheckoutSession(body) {
   };
 }
 
+
+// NEW: Cancel an authenticated CJ preview checkout.
+//
+// A session cannot be deleted if an associated
+// CJ Stripe test-payment record already exists.
+//
+// This protects payment history and prevents
+// deleting a checkout that needs payment review.
+async function cancelCJCheckoutSession(body) {
+
+  ensurePreviewMode();
+
+  const {
+    checkoutId,
+    tokenHash
+  } = getCheckoutAccess(body);
+
+  try {
+
+    // Delete only authenticated preview sessions
+    // that have no associated payment attempts.
+    const result = await pool.query(`
+      DELETE FROM yearbe_cj_checkout_sessions AS c
+
+      WHERE c.checkout_id = $1
+        AND c.access_token_hash = $2
+        AND c.preview_only = TRUE
+        AND c.payment_allowed = FALSE
+
+        AND NOT EXISTS (
+          SELECT 1
+          FROM yearbe_cj_test_payments AS p
+          WHERE p.checkout_id = c.checkout_id
+        )
+
+      RETURNING c.checkout_id
+    `, [
+      checkoutId,
+      tokenHash
+    ]);
+
+    // Successfully cancelled and deleted
+    if (result.rowCount === 1) {
+
+      console.log(
+        "CJ preview checkout cancelled:",
+        checkoutId
+      );
+
+      return {
+
+        success: true,
+
+        checkoutId,
+
+        status: "cancelled",
+
+        validated: false,
+
+        previewOnly: true,
+
+        paymentAllowed: false
+      };
+    }
+
+    // Determine whether the credentials are invalid
+    // or the session has a related payment record.
+    const existing = await pool.query(`
+      SELECT 1
+
+      FROM yearbe_cj_checkout_sessions
+
+      WHERE checkout_id = $1
+        AND access_token_hash = $2
+    `, [
+      checkoutId,
+      tokenHash
+    ]);
+
+    if (existing.rowCount === 0) {
+
+      throw new CheckoutSessionError(
+        "Checkout session not found",
+        404
+      );
+    }
+
+    // Authenticated session exists but cannot
+    // safely be deleted.
+    throw new CheckoutSessionError(
+      "Checkout has a payment record and requires review",
+      409
+    );
+
+  } catch (error) {
+
+    // Protect against a payment record being inserted
+    // concurrently with the cancellation request.
+    //
+    // PostgreSQL foreign key violation = 23503
+    if (error.code === "23503") {
+
+      throw new CheckoutSessionError(
+        "Checkout has a payment record and requires review",
+        409
+      );
+    }
+
+    throw error;
+  }
+}
+
+
+// Export all CJ checkout session services
 module.exports = {
-
   createCJCheckoutSession,
-
   getCJCheckoutSession,
-
   revalidateCJCheckoutSession,
-
+  cancelCJCheckoutSession,
+  getCheckoutAccess,
   CheckoutSessionError,
-
   CheckoutValidationError
 };

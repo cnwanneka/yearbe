@@ -10,6 +10,9 @@ const nodemailer = require("nodemailer");
 const cjCatalogue = require("./routes/cjCatalogue");
 const addressLookup = require("./routes/addressLookup");
 const bedsheetPayment = require("./routes/bedsheetPayment");
+const {
+  handleCJTestWebhook
+} = require("./routes/cjTestWebhook");
 
 const app = express();
 const port = 3001;
@@ -34,6 +37,22 @@ app.post(
   }),
   bedsheetPayment.handleWebhook
 );
+
+// Separate CJ development test webhook.
+// Must receive the raw body before JSON parsing.
+if (
+  process.env.NODE_ENV !== "production" &&
+  process.env.YEARBE_CATALOGUE_PREVIEW === "1"
+) {
+  app.post(
+    "/payment/cj-test-webhook",
+    express.raw({
+      type: "application/json",
+      limit: "100kb"
+    }),
+    handleCJTestWebhook
+  );
+}
 
 // JSON parser for all other routes
 app.use(bodyParser.json());

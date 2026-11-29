@@ -1,9 +1,33 @@
 
+"use strict";
+
 const express = require("express");
 const pool = require("../database/db");
 
 const router = express.Router();
+
+const {
+  checkCJPaymentReadinessWithWarehouse,
+  prepareCJStripePaymentWithWarehouse
+} = require("../services/cjWarehousePaymentGuard");
+
+const {
+  checkCJWarehouseEligibility
+} = require("../services/cjWarehouseEligibility");
+
+const { checkCJUKRetailTax } = require("../services/cjUKRetailTax");
+
+const {
+  checkCJImportShippingAssessment
+} = require("../services/cjImportShippingAssessment");
+
+const {
+  listCJImportEvidence,
+  addCJImportEvidence
+} = require("../services/cjImportEvidence");
+
 const { getProductQuote } = require("../services/cjPricing");
+
 const {
   validateCJCheckout,
   CheckoutValidationError
@@ -13,6 +37,7 @@ const {
   createCJCheckoutSession,
   getCJCheckoutSession,
   revalidateCJCheckoutSession,
+  cancelCJCheckoutSession,
   CheckoutSessionError
 } = require("../services/cjCheckoutSessions");
 
@@ -21,7 +46,14 @@ const {
   SUPPORTED_CURRENCIES
 } = require("../services/currencyService");
 
-// Restrict this development preview to local connections
+const {
+  createCJPaymentLockTest,
+  discardCJPaymentLockTest
+} = require("../services/cjPaymentLockTest");
+
+// The entire CJ catalogue and checkout preview remains local-only.
+// Do not make this route public until production auth, rate limiting,
+// checkout verification, tax and payment controls have been audited.
 router.use((req, res, next) => {
   const localAddresses = [
     "127.0.0.1",
@@ -38,7 +70,6 @@ router.use((req, res, next) => {
   next();
 });
 
-
 router.get("/categories", async (req, res) => {
   try {
     const result = await pool.query(`
@@ -53,7 +84,7 @@ router.get("/categories", async (req, res) => {
       ORDER BY 1
     `);
 
-    res.json({
+    return res.json({
       success: true,
       categories: result.rows
     });
@@ -61,7 +92,7 @@ router.get("/categories", async (req, res) => {
   } catch (error) {
     console.error("Category error:", error.message);
 
-    res.status(500).json({
+    return res.status(500).json({
       error: "Unable to retrieve categories"
     });
   }
@@ -72,11 +103,8 @@ router.get("/products", async (req, res) => {
     const page = Number(req.query.page || 1);
     const limit = Number(req.query.limit || 20);
 
-    const search = String(req.query.search || "")
-      .trim();
-
-    const category = String(req.query.category || "")
-      .trim();
+    const search = String(req.query.search || "").trim();
+    const category = String(req.query.category || "").trim();
 
     if (
       !Number.isInteger(page) ||
@@ -148,7 +176,7 @@ router.get("/products", async (req, res) => {
       LIMIT $3 OFFSET $4
     `, [search, category, limit, offset]);
 
-    res.json({
+    return res.json({
       success: true,
       previewOnly: true,
       page,
@@ -161,20 +189,21 @@ router.get("/products", async (req, res) => {
   } catch (error) {
     console.error("Catalogue error:", error.message);
 
-    res.status(500).json({
+    return res.status(500).json({
       error: "Unable to retrieve catalogue"
     });
   }
 });
 
-
-
 router.get("/products/:id", async (req, res) => {
   try {
     const id = Number(req.params.id);
 
-    if (!Number.isInteger(id) || id < 1 ||
-        id > 2147483647) {
+    if (
+      !Number.isInteger(id) ||
+      id < 1 ||
+      id > 2147483647
+    ) {
       return res.status(400).json({
         error: "Invalid product ID"
       });
@@ -203,7 +232,7 @@ router.get("/products/:id", async (req, res) => {
       ORDER BY id
     `, [id]);
 
-    res.json({
+    return res.json({
       success: true,
       previewOnly: true,
       product: productResult.rows[0],
@@ -213,22 +242,58 @@ router.get("/products/:id", async (req, res) => {
   } catch (error) {
     console.error("Product details error:", error.message);
 
-    res.status(500).json({
+    return res.status(500).json({
       error: "Unable to retrieve product details"
     });
   }
 });
 
+// A provisional quote must never be promoted into a checkout approval.
+// Reject an unexpected or older pricing-service response instead of
+// assuming a supplier freight estimate is the final payable amount.
+function requireProvisionalQuote(quote) {
+  if (
+    !quote ||
+    quote.previewOnly !== true ||
+    quote.readOnly !== true ||
+    quote.quoteStatus !== "provisional" ||
+    quote.readyForPayment !== false ||
+    quote.paymentAllowed !== false ||
+    quote.stripePaymentIntentCreated !== false ||
+    quote.supplierOrderCreated !== false ||
+    quote.finalRetailTaxVerified !== false ||
+    quote.shippingAndImportFeesVerified !== false ||
+    quote.finalCustomerPayablePence !== null ||
+    ![
+      "warehouse_candidate",
+      "factory_procurement_preview"
+    ].includes(quote.fulfilmentMode) ||
+    typeof quote.sellingPriceGBP !== "string" ||
+    !/^(0|[1-9]\d*)\.\d{2}$/.test(quote.sellingPriceGBP) ||
+    Number(quote.sellingPriceGBP) <= 0 ||
+    quote.currency !== "GBP" ||
+    typeof quote.shippingMethod !== "string" ||
+    !quote.shippingMethod.trim()
+  ) {
+    throw new Error("Provisional CJ quote unavailable");
+  }
+}
 
+// Shared local-development limiter for requests that may call CJ.
 let quoteInProgress = false;
 let nextQuoteAt = 0;
 
 router.post("/quote", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+
   const {
     variantId,
     quantity = 1,
     destination = "GB",
-    currency = "GBP"
+    currency = "GBP",
+    origin = "CN",
+    preferredMethod = "",
+    postcode = ""
   } = req.body || {};
 
   if (
@@ -240,7 +305,14 @@ router.post("/quote", async (req, res) => {
     quantity > 20 ||
     typeof destination !== "string" ||
     !/^[A-Z]{2}$/.test(destination) ||
-    !SUPPORTED_CURRENCIES.includes(currency)
+    typeof origin !== "string" ||
+    !/^[A-Z]{2}$/.test(origin) ||
+    typeof currency !== "string" ||
+    !SUPPORTED_CURRENCIES.includes(currency) ||
+    typeof preferredMethod !== "string" ||
+    preferredMethod.length > 100 ||
+    typeof postcode !== "string" ||
+    postcode.length > 30
   ) {
     return res.status(400).json({
       error: "Invalid quotation request"
@@ -256,6 +328,7 @@ router.post("/quote", async (req, res) => {
   quoteInProgress = true;
 
   try {
+    // SKU comes from the database, not the browser.
     const result = await pool.query(`
       SELECT v.sku
       FROM cj_variants v
@@ -274,26 +347,76 @@ router.post("/quote", async (req, res) => {
       sku: result.rows[0].sku,
       variantId,
       destination,
-      quantity
+      origin,
+      quantity,
+      preferredMethod,
+      postcode
     });
+
+    requireProvisionalQuote(quote);
 
     const converted = await convertGBP(
       quote.sellingPriceGBP,
       currency
     );
 
-    res.set("Cache-Control", "no-store");
+    if (
+      !converted ||
+      typeof converted.formattedPrice !== "string"
+    ) {
+      throw new Error("Currency conversion unavailable");
+    }
 
-    res.json({
+    // Keep the fields used by the existing product page and basket.
+    // Additional fields describe supplier evidence, NOT payment approval.
+    return res.json({
       success: true,
       previewOnly: true,
+      readOnly: true,
+
       quantity,
       destination,
       currency,
+
       priceGBP: quote.sellingPriceGBP,
       displayPrice: converted.formattedPrice,
       shippingMethod: quote.shippingMethod,
-      transitTime: quote.transitTime
+      transitTime: quote.transitTime,
+
+      fulfilmentMode: quote.fulfilmentMode,
+      requiresProcurement: quote.requiresProcurement === true,
+
+      warehouseStockCandidate:
+        quote.warehouseStockCandidate === true,
+
+      factoryStockCandidate:
+        quote.factoryStockCandidate === true,
+
+      quoteStatus: "provisional",
+
+      shippingQuoteType:
+        quote.shippingQuoteType || "CJ trial estimate",
+
+      supplierAvailabilityConfirmed: false,
+      dispatchOriginConfirmed: false,
+      shippingAndImportFeesVerified: false,
+      finalRetailTaxVerified: false,
+      finalCustomerPayablePence: null,
+
+      readyForPayment: false,
+      paymentAllowed: false,
+      stripePaymentIntentCreated: false,
+      supplierOrderCreated: false,
+
+      blockers: [
+        "The displayed price is provisional, including estimated delivery but excluding unverified applicable retail taxes.",
+
+        quote.fulfilmentMode === "factory_procurement_preview"
+          ? "Factory stock requires CJ procurement; supplier availability and dispatch are not guaranteed."
+          : "Reported warehouse inventory does not confirm allocation or dispatch origin.",
+
+        "Final VAT, customs responsibilities and customer-payable amount need separate server-side verification."
+      ]
     });
 
   } catch (error) {
@@ -303,10 +426,12 @@ router.post("/quote", async (req, res) => {
       "Inventory needs refreshing",
       "GBP costs need refreshing",
       "Insufficient reported stock",
-      "No shipping options available"
+      "No qualifying warehouse or factory stock reported for this origin",
+      "No shipping options available",
+      "Requested shipping method unavailable"
     ];
 
-    res.status(422).json({
+    return res.status(422).json({
       error: safeErrors.includes(error.message)
         ? error.message
         : "Unable to calculate delivery price"
@@ -318,13 +443,12 @@ router.post("/quote", async (req, res) => {
   }
 });
 
-
-// Secure CJ checkout validation — preview only
+// Secure CJ checkout validation — still preview-only.
+// The validation service must independently rebuild basket contents;
+// it must not trust price or availability flags stored in a browser cart.
 router.post("/validate-checkout", async (req, res) => {
-
   res.set("Cache-Control", "no-store");
 
-  // Share the existing quotation request limiter
   if (quoteInProgress || Date.now() < nextQuoteAt) {
     return res.status(429).json({
       success: false,
@@ -335,7 +459,6 @@ router.post("/validate-checkout", async (req, res) => {
   quoteInProgress = true;
 
   try {
-
     const result = await validateCJCheckout(
       req.body || {}
     );
@@ -343,7 +466,6 @@ router.post("/validate-checkout", async (req, res) => {
     return res.json(result);
 
   } catch (error) {
-
     console.error(
       "Checkout validation error:",
       error.message
@@ -368,14 +490,12 @@ router.post("/validate-checkout", async (req, res) => {
     });
 
   } finally {
-
     quoteInProgress = false;
     nextQuoteAt = Date.now() + 1500;
-
   }
 });
 
-// Shared handler for secure preview checkout sessions
+// Shared handler for authenticated CJ preview checkout sessions.
 async function handleCJSessionRequest(
   req,
   res,
@@ -383,27 +503,15 @@ async function handleCJSessionRequest(
   requiresLiveValidation = false,
   successStatus = 200
 ) {
-
   res.set("Cache-Control", "no-store");
 
-  // Reuse the existing CJ quotation limiter
   if (requiresLiveValidation) {
-
-    if (
-      quoteInProgress ||
-      Date.now() < nextQuoteAt
-    ) {
-
+    if (quoteInProgress || Date.now() < nextQuoteAt) {
       return res.status(429).json({
-
         success: false,
-
         previewOnly: true,
-
         paymentAllowed: false,
-
-        error:
-          "Please wait a few seconds and try again"
+        error: "Please wait a few seconds and try again"
       });
     }
 
@@ -411,17 +519,11 @@ async function handleCJSessionRequest(
   }
 
   try {
+    const result = await operation(req.body || {});
 
-    const result = await operation(
-      req.body || {}
-    );
-
-    return res.status(
-      successStatus
-    ).json(result);
+    return res.status(successStatus).json(result);
 
   } catch (error) {
-
     console.error(
       "CJ checkout session error:",
       error.message
@@ -431,91 +533,125 @@ async function handleCJSessionRequest(
       error instanceof CheckoutSessionError ||
       error instanceof CheckoutValidationError
     ) {
-
       return res.status(error.status).json({
-
         success: false,
-
         validated: false,
-
         previewOnly: true,
-
         paymentAllowed: false,
-
         error: error.message
       });
     }
 
     return res.status(500).json({
-
       success: false,
-
       validated: false,
-
       previewOnly: true,
-
       paymentAllowed: false,
-
-      error:
-        "Unable to process checkout session"
+      error: "Unable to process checkout session"
     });
 
   } finally {
-
     if (requiresLiveValidation) {
-
       quoteInProgress = false;
-
       nextQuoteAt = Date.now() + 1500;
     }
   }
 }
 
-// Create a secure CJ checkout session
-router.post("/checkout/create", (req, res) => {
+// Create a secure CJ preview checkout session.
+router.post("/checkout/create", (req, res) =>
+  handleCJSessionRequest(
+    req, res, createCJCheckoutSession, true, 201
+  )
+);
 
-  return handleCJSessionRequest(
+// Retrieve checkout session.
+router.post("/checkout/status", (req, res) =>
+  handleCJSessionRequest(
+    req, res, getCJCheckoutSession
+  )
+);
 
-    req,
+// Revalidate checkout session.
+router.post("/checkout/revalidate", (req, res) =>
+  handleCJSessionRequest(
+    req, res, revalidateCJCheckoutSession, true
+  )
+);
 
-    res,
+// Cancel checkout session.
+router.post("/checkout/cancel", (req, res) =>
+  handleCJSessionRequest(
+    req, res, cancelCJCheckoutSession
+  )
+);
 
-    createCJCheckoutSession,
+// Read-only payment preflight with live warehouse checks.
+router.post("/checkout/payment-preflight", (req, res) =>
+  handleCJSessionRequest(
+    req, res, checkCJPaymentReadinessWithWarehouse, true
+  )
+);
 
-    true,
+// Database-only payment locking tests.
+router.post("/checkout/payment-lock-test/create", (req, res) =>
+  handleCJSessionRequest(
+    req, res, createCJPaymentLockTest
+  )
+);
 
-    201
-  );
-});
+router.post("/checkout/payment-lock-test/discard", (req, res) =>
+  handleCJSessionRequest(
+    req, res, discardCJPaymentLockTest
+  )
+);
 
-// Retrieve a secure CJ checkout session
-router.post("/checkout/status", (req, res) => {
+// Stripe payment preparation remains development-only.
+// It must not create a real payment.
+router.post("/checkout/payment-attempt/prepare", (req, res) =>
+  handleCJSessionRequest(
+    req, res, prepareCJStripePaymentWithWarehouse, true
+  )
+);
 
-  return handleCJSessionRequest(
+// Read-only live warehouse inventory inspection.
+router.post("/checkout/warehouse-stock", (req, res) =>
+  handleCJSessionRequest(
+    req, res, checkCJWarehouseEligibility, true
+  )
+);
 
-    req,
+// Authenticated UK retail-tax review.
+router.post("/checkout/uk-retail-tax", (req, res) =>
+  handleCJSessionRequest(
+    req, res, checkCJUKRetailTax
+  )
+);
 
-    res,
+// Authenticated import and shipping review.
+router.post("/checkout/uk-import-shipping", (req, res) =>
+  handleCJSessionRequest(
+    req, res, checkCJImportShippingAssessment
+  )
+);
 
-    getCJCheckoutSession
-  );
-});
+// Manual evidence ledger; these operations do not create payments.
+router.post("/checkout/import-evidence/list", (req, res) =>
+  handleCJSessionRequest(
+    req, res, listCJImportEvidence
+  )
+);
 
-// Revalidate an existing CJ checkout session
-router.post("/checkout/revalidate", (req, res) => {
+router.post("/checkout/import-evidence/add", (req, res) =>
+  handleCJSessionRequest(
+    req, res, addCJImportEvidence
+  )
+);
 
-  return handleCJSessionRequest(
-
-    req,
-
-    res,
-
-    revalidateCJCheckoutSession,
-
-    true
-  );
-});
+router.use(
+  "/product-evidence",
+  require("./cjProductEvidenceRoutes")
+);
 
 module.exports = router;
-
 
