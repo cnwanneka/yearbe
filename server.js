@@ -1,4 +1,5 @@
 
+"use strict";
 
 require("dotenv").config();
 
@@ -8,6 +9,8 @@ const cors = require("cors");
 const nodemailer = require("nodemailer");
 
 const cjCatalogue = require("./routes/cjCatalogue");
+const cjCheckoutPriceReview = require("./routes/cjCheckoutPriceReviewRoutes");
+const cjPaymentReconciliation = require("./routes/cjPaymentReconciliationRoutes");
 const addressLookup = require("./routes/addressLookup");
 const bedsheetPayment = require("./routes/bedsheetPayment");
 const {
@@ -28,8 +31,7 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
-// Stripe webhook must be registered BEFORE
-// the JSON body parser
+// Raw Stripe webhook must be registered before the JSON parser.
 app.post(
   "/payment/webhook",
   express.raw({
@@ -38,8 +40,7 @@ app.post(
   bedsheetPayment.handleWebhook
 );
 
-// Separate CJ development test webhook.
-// Must receive the raw body before JSON parsing.
+// CJ signature-only test webhook, unavailable in production.
 if (
   process.env.NODE_ENV !== "production" &&
   process.env.YEARBE_CATALOGUE_PREVIEW === "1"
@@ -54,52 +55,40 @@ if (
   );
 }
 
-// JSON parser for all other routes
+// JSON parser for all other routes.
 app.use(bodyParser.json());
 
-// Address lookup
-app.use(
-  "/api/addresses",
-  addressLookup
-);
+app.use("/api/addresses", addressLookup);
+app.use("/payment", bedsheetPayment);
 
-// Yearbe bedsheet payments
-app.use(
-  "/payment",
-  bedsheetPayment
-);
-
-// CJ development preview only
+// CJ routes are local-only and development-only.
 if (
   process.env.NODE_ENV !== "production" &&
   process.env.YEARBE_CATALOGUE_PREVIEW === "1"
 ) {
-
   app.use(
-    "/api/cj",
-    cjCatalogue
+    "/api/cj/checkout/price-review",
+    cjCheckoutPriceReview
   );
 
+  app.use(
+    "/api/cj/checkout/payment-reconciliation",
+    cjPaymentReconciliation
+  );
+
+  app.use("/api/cj", cjCatalogue);
 }
 
-// Existing email configuration
+// Existing email configuration.
 const transporter = nodemailer.createTransport({
   service: "gmail",
-
   auth: {
     user: process.env.GMAIL_USER,
     pass: process.env.GMAIL_PASS
   }
 });
 
-// Existing email confirmation function
-const sendConfirmationEmail = (
-  to,
-  subject,
-  text,
-  html
-) => {
-
+const sendConfirmationEmail = (to, subject, text, html) => {
   const mailOptions = {
     from: process.env.GMAIL_USER,
     to,
@@ -111,34 +100,24 @@ const sendConfirmationEmail = (
   transporter.sendMail(
     mailOptions,
     function (error, info) {
-
       if (error) {
-
         console.log(
           "Error sending email:",
           error
         );
-
       } else {
-
         console.log(
           "Email sent:",
           info.response
         );
-
       }
     }
   );
 };
 
 app.listen(port, () => {
-
-  console.log(
-    `Server running on port ${port}`
-  );
-
+  console.log(`Server running on port ${port}`);
   console.log(
     "Stripe webhook endpoint: /payment/webhook"
   );
-
 });

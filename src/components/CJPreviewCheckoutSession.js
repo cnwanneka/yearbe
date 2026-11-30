@@ -8,6 +8,8 @@ import React, {
 } from "react";
 import CJProductEvidenceLibrary from "./CJProductEvidenceLibrary";
 import CJImportEvidenceReview from "./CJImportEvidenceReview";
+import CJCheckoutPriceReview from "./CJCheckoutPriceReview";
+import CJPaymentReconciliation from "./CJPaymentReconciliation";
 
 const API_BASE =
   "http://localhost:3001/api/cj/checkout";
@@ -1749,6 +1751,25 @@ export default function CJPreviewCheckoutSession({
             checkoutRevision={session.revision}
             checkoutToken={checkoutToken}
             enabled={currentlyValidated && Boolean(checkoutToken)}
+          />
+
+          {/* Authenticated, read-only checkout price-integrity review. */}
+          <CJCheckoutPriceReview
+            key={`price-review:${session.checkoutId}:${session.revision}`}
+            checkoutId={session.checkoutId}
+            checkoutRevision={session.revision}
+            checkoutToken={checkoutToken}
+            enabled={currentlyValidated && Boolean(checkoutToken)}
+          />
+
+          {/* Read-only database payment reconciliation. */}
+          <CJPaymentReconciliation
+            key={`payment-reconciliation:${session.checkoutId}:${session.revision}`}
+            checkoutId={session.checkoutId}
+            checkoutRevision={session.revision}
+            checkoutToken={checkoutToken}
+            trustedAmountPence={session.amountPence}
+            enabled={Boolean(checkoutToken) && !Boolean(busy)}
           />
 
           {/* NEW PAYMENT READINESS RESULTS */}
