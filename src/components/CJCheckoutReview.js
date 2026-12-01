@@ -5,10 +5,10 @@ const BASE = (
   process.env.REACT_APP_PUBLIC_API_BASE_URL ||
   (process.env.NODE_ENV === "development" ? "http://localhost:3001" : "")
 ).replace(/\/+$/, "");
-const API = `${BASE}/api/public/cj/checkout`;
+const CHECKOUT_API = `${BASE}/api/public/cj/checkout`;
+const FULFILMENT_API = `${BASE}/api/public/cj/fulfilment`;
 
-// This is a read-only customer review step. It does NOT collect card data,
-// enter an order, enable Stripe, or place a CJdropshipping supplier order.
+// No card collection or supplier order. Both actions are review-only.
 export default function CJCheckoutReview({
   quote,
   variantId,
@@ -17,26 +17,44 @@ export default function CJCheckoutReview({
   postcode
 }) {
   const [working, setWorking] = useState(false);
+  const [planWorking, setPlanWorking] = useState(false);
   const [error, setError] = useState("");
+  const [planError, setPlanError] = useState("");
   const [review, setReview] = useState(null);
-  const requestController = useRef(null);
+  const [plan, setPlan] = useState(null);
+  const reviewController = useRef(null);
+  const planController = useRef(null);
+
+  // Any new supplier estimate invalidates the displayed checkout review.
+  useEffect(() => {
+    if (reviewController.current) reviewController.current.abort();
+    if (planController.current) planController.current.abort();
+    setWorking(false);
+    setPlanWorking(false);
+    setError("");
+    setPlanError("");
+    setReview(null);
+    setPlan(null);
+  }, [quote]);
 
   useEffect(() => () => {
-    if (requestController.current) requestController.current.abort();
+    if (reviewController.current) reviewController.current.abort();
+    if (planController.current) planController.current.abort();
   }, []);
 
   async function prepareCheckout() {
     if (!quote || working || !variantId) return;
-
     const controller = new AbortController();
-    requestController.current = controller;
+    reviewController.current = controller;
     setWorking(true);
     setError("");
+    setPlanError("");
     setReview(null);
-
+    setPlan(null);
     const timeout = setTimeout(() => controller.abort(), 30000);
+
     try {
-      const response = await fetch(`${API}/prepare`, {
+      const response = await fetch(`${CHECKOUT_API}/prepare`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
@@ -49,7 +67,6 @@ export default function CJCheckoutReview({
         })
       });
       const data = await response.json();
-
       if (!response.ok || data.success !== true) {
         throw new Error(data.error || "Checkout review is unavailable.");
       }
@@ -64,25 +81,74 @@ export default function CJCheckoutReview({
         data.destination !== destination ||
         data.currency !== "GBP" ||
         !/^(0|[1-9]\d*)\.\d{2}$/.test(data.estimatedTotalGBP) ||
+        typeof data.checkoutToken !== "string" ||
+        !/^[0-9a-f]{64}$/.test(data.checkoutToken) ||
         !Array.isArray(data.blockers)
       ) {
         throw new Error("Invalid checkout review response.");
       }
-
       if (!controller.signal.aborted) setReview(data);
     } catch (err) {
-      if (requestController.current === controller) {
-        setError(
-          controller.signal.aborted
-            ? "Checkout review timed out. Please try again."
-            : err.message
-        );
+      if (reviewController.current === controller) {
+        setError(controller.signal.aborted
+          ? "Checkout review was interrupted. Please try again."
+          : err.message);
       }
     } finally {
       clearTimeout(timeout);
-      if (requestController.current === controller) {
-        requestController.current = null;
+      if (reviewController.current === controller) {
+        reviewController.current = null;
         setWorking(false);
+      }
+    }
+  }
+
+  async function prepareFulfilment() {
+    if (!review || planWorking) return;
+    const controller = new AbortController();
+    planController.current = controller;
+    setPlanWorking(true);
+    setPlanError("");
+    const timeout = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const response = await fetch(`${FULFILMENT_API}/prepare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          checkoutId: review.checkoutId,
+          checkoutToken: review.checkoutToken
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.success !== true) {
+        throw new Error(data.error || "Supplier plan is unavailable.");
+      }
+      if (
+        data.checkoutId !== review.checkoutId ||
+        data.status !== "blocked_pending_compliance" ||
+        data.paymentAllowed !== false ||
+        data.readyForPayment !== false ||
+        data.dispatchAllowed !== false ||
+        data.supplierOrderCreated !== false ||
+        data.cjOrderId !== null ||
+        !Array.isArray(data.blockers)
+      ) {
+        throw new Error("Invalid fulfilment preparation response.");
+      }
+      if (!controller.signal.aborted) setPlan(data);
+    } catch (err) {
+      if (planController.current === controller) {
+        setPlanError(controller.signal.aborted
+          ? "Supplier preparation was interrupted. Please try again."
+          : err.message);
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (planController.current === controller) {
+        planController.current = null;
+        setPlanWorking(false);
       }
     }
   }
@@ -91,23 +157,19 @@ export default function CJCheckoutReview({
     <section aria-label="CJ checkout review" className="cj-quote-container">
       <h2>Review checkout</h2>
       <p className="cj-quote-note">
-        The next step rechecks the latest supplier price and shipping method
-        and prepares a 15-minute review. No payment will be taken.
+        Recheck the price and shipping for a 15-minute checkout review.
+        No payment will be taken.
       </p>
-
       <button
         type="button"
         className="cj-calculate-button"
         onClick={prepareCheckout}
-        disabled={working || (destination === "GB" && !postcode.trim())}
+        disabled={working || planWorking || (destination === "GB" && !postcode.trim())}
       >
         {working ? "Preparing checkout review..." : "Prepare checkout (no payment)"}
       </button>
-
       {destination === "GB" && !postcode.trim() && (
-        <p className="cj-quote-note">
-          Enter a UK postcode above to prepare a checkout review.
-        </p>
+        <p className="cj-quote-note">Enter a UK postcode above first.</p>
       )}
       {error && <p role="alert" className="cj-quote-error">{error}</p>}
 
@@ -119,23 +181,47 @@ export default function CJCheckoutReview({
           <p className="cj-quote-price">£{review.estimatedTotalGBP}</p>
           <p className="cj-quote-note">
             Estimated total including trial freight, not the amount payable.
-            Applicable taxes and final import or delivery fees have not been approved.
           </p>
           {review.estimatedTotalGBP !== quote.estimatedTotalGBP && (
-            <p role="alert">
-              The supplier quotation changed since your earlier estimate.
-              The newer amount appears above.
-            </p>
+            <p role="alert">The supplier estimate has changed; the newer amount appears above.</p>
           )}
           <p><strong>Shipping:</strong> {review.shippingMethod}</p>
-          <p><strong>Review expires:</strong> {new Date(review.expiresAt).toLocaleString("en-GB")}</p>
+          <p><strong>Expires:</strong> {new Date(review.expiresAt).toLocaleString("en-GB")}</p>
           <p><strong>Before purchases can open:</strong></p>
           <ul>
             {review.blockers.map((reason, i) => <li key={i}>{reason}</li>)}
           </ul>
+
+          <button
+            type="button"
+            className="cj-calculate-button"
+            onClick={prepareFulfilment}
+            disabled={planWorking || new Date(review.expiresAt).getTime() <= Date.now()}
+          >
+            {planWorking
+              ? "Preparing supplier plan..."
+              : "Prepare CJ fulfilment plan (no order)"}
+          </button>
+          {planError && <p role="alert" className="cj-quote-error">{planError}</p>}
+        </div>
+      )}
+
+      {plan && (
+        <div className="cj-quote-result" role="status">
+          <h3>CJ supplier-order plan saved</h3>
+          <p><strong>Yearbe supplier reference:</strong> {plan.orderNumber}</p>
+          <p><strong>Status:</strong> Blocked pending compliance and payment</p>
+          <p><strong>Destination:</strong> {plan.destination}</p>
+          <p><strong>Shipping:</strong> {plan.shippingMethod}</p>
+          <p><strong>Provisional total:</strong> £{plan.estimatedTotalGBP}</p>
+          {plan.reused && <p>The existing plan was reused; no duplicate was created.</p>}
+          <p><strong>Still required:</strong></p>
+          <ul>
+            {plan.blockers.map((reason, i) => <li key={i}>{reason}</li>)}
+          </ul>
           <p className="cj-quote-note">
-            This reference is for review only. It is not a purchase or a
-            reservation of stock, and no customer card details are collected.
+            No supplier order, payment, shipment or stock reservation exists.
+            This record is for preparation only.
           </p>
         </div>
       )}

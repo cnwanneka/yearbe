@@ -11,6 +11,7 @@ const nodemailer = require("nodemailer");
 const cjCatalogue = require("./routes/cjCatalogue");
 const cjPublicCatalogue = require("./routes/cjPublicCatalogue");
 const cjPublicCheckoutReview = require("./routes/cjPublicCheckoutReview");
+const cjFulfilmentPreparation = require("./routes/cjFulfilmentPreparation");
 const cjCheckoutPriceReview = require("./routes/cjCheckoutPriceReviewRoutes");
 const cjPaymentReconciliation = require("./routes/cjPaymentReconciliationRoutes");
 const addressLookup = require("./routes/addressLookup");
@@ -36,9 +37,7 @@ app.use(cors(corsOptions));
 // Raw Stripe webhook must be registered before the JSON parser.
 app.post(
   "/payment/webhook",
-  express.raw({
-    type: "application/json"
-  }),
+  express.raw({ type: "application/json" }),
   bedsheetPayment.handleWebhook
 );
 
@@ -49,19 +48,18 @@ if (
 ) {
   app.post(
     "/payment/cj-test-webhook",
-    express.raw({
-      type: "application/json",
-      limit: "100kb"
-    }),
+    express.raw({ type: "application/json", limit: "100kb" }),
     handleCJTestWebhook
   );
 }
 
-// JSON parser for all other routes.
 app.use(bodyParser.json());
 
 app.use("/api/addresses", addressLookup);
 app.use("/payment", bedsheetPayment);
+
+// Public CJ order planning (NEVER submits an order to CJ).
+app.use("/api/public/cj/fulfilment", cjFulfilmentPreparation);
 
 // Public CJ checkout REVIEW only. No payment or supplier-order endpoints.
 app.use("/api/public/cj/checkout", cjPublicCheckoutReview);
@@ -110,15 +108,9 @@ const sendConfirmationEmail = (to, subject, text, html) => {
     mailOptions,
     function (error, info) {
       if (error) {
-        console.log(
-          "Error sending email:",
-          error
-        );
+        console.log("Error sending email:", error);
       } else {
-        console.log(
-          "Email sent:",
-          info.response
-        );
+        console.log("Email sent:", info.response);
       }
     }
   );
@@ -126,7 +118,5 @@ const sendConfirmationEmail = (to, subject, text, html) => {
 
 app.listen(port, () => {
   console.log(`Server running on port ${port}`);
-  console.log(
-    "Stripe webhook endpoint: /payment/webhook"
-  );
+  console.log("Stripe webhook endpoint: /payment/webhook");
 });
