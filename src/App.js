@@ -20,6 +20,8 @@ import SingleBedsheetDetail from "./components/SingleBedsheetDetail";
 import DoubleBedsheetDetail from "./components/DoubleBedsheetDetail";
 import CJCatalogue from "./components/CJCatalogue";
 import CJProductDetail from "./components/CJProductDetail";
+import CJPublicCatalogue from "./components/CJPublicCatalogue";
+import CJPublicProductDetail from "./components/CJPublicProductDetail";
 
 const stripeKey = process.env.REACT_APP_STRIPE_KEY;
 const stripePromise = stripeKey ? loadStripe(stripeKey) : null;
@@ -38,6 +40,11 @@ function App() {
               <Route path="/about" element={<About />} />
               <Route path="/contact" element={<Contact />} />
 
+              {/* Public browse-only CJ shop: no quote or checkout actions. */}
+              <Route path="/shop" element={<CJPublicCatalogue />} />
+              <Route path="/shop/:id" element={<CJPublicProductDetail />} />
+
+              {/* Existing private/local CJ development workflow unchanged. */}
               {process.env.NODE_ENV === "development" && (
                 <>
                   <Route path="/cj-catalogue" element={<CJCatalogue />} />
