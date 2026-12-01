@@ -1,30 +1,27 @@
 
 "use strict";
 
-// Public, browse-only CJ catalogue.
+// Public read-only CJ catalogue and provisional freight quotations.
 // Uses a dedicated PostgreSQL SELECT-only account for yearbe_live.
-// The normal development/payment database connection is unchanged.
+// It NEVER starts Stripe payments, reserves inventory, or creates CJ orders.
 
 const express = require("express");
 const rateLimit = require("express-rate-limit");
 const { Pool } = require("pg");
+const { getProductQuote } = require("../services/cjPricing");
 
 const router = express.Router();
 const DATABASE = "yearbe_live";
 const READER = "yearbe_cj_reader";
-
 const dbHost = process.env.CJ_PUBLIC_DB_HOST || "localhost";
-const isLocalHost = ["localhost", "127.0.0.1", "::1"]
-  .includes(dbHost);
 
 const configured =
   process.env.CJ_PUBLIC_DB_NAME === DATABASE &&
   process.env.CJ_PUBLIC_DB_USER === READER &&
   Boolean(process.env.CJ_PUBLIC_DB_PASSWORD) &&
-  isLocalHost;
+  ["localhost", "127.0.0.1", "::1"].includes(dbHost);
 
-// Do not open public catalogue access without its dedicated
-// read-only credentials.
+// No remote database or administrative PostgreSQL credentials are accepted.
 const cataloguePool = configured
   ? new Pool({
       host: dbHost,
@@ -49,14 +46,13 @@ router.use(rateLimit({
 
 router.use((req, res, next) => {
   res.set("X-Content-Type-Options", "nosniff");
-  res.set("Cache-Control", "public, max-age=60");
+  res.set("Cache-Control", "no-store");
 
   if (
     (process.env.NODE_ENV === "production" &&
       process.env.YEARBE_CJ_PUBLIC_CATALOGUE !== "1") ||
     !cataloguePool
   ) {
-    res.set("Cache-Control", "no-store");
     return res.status(503).json({
       success: false,
       error: "The wider catalogue is not available yet."
@@ -67,21 +63,15 @@ router.use((req, res, next) => {
 });
 
 function failure(res, error) {
-  console.error("CJ public catalogue read failed:", error.message);
-
-  res.set("Cache-Control", "no-store");
-
+  console.error("CJ public catalogue request failed:", error.message);
   return res.status(503).json({
     success: false,
     error: "The catalogue is temporarily unavailable."
   });
 }
 
-// These requirements are shared by the catalogue, category list,
-// and individual product pages.
-//
-// Reported stock may include CJ factory inventory. This is strictly
-// a browsing filter and does NOT authorise payment or fulfilment.
+// These are browsing candidates, NOT proof of supply or saleability.
+// Factory inventory is intentionally permitted for browse-only display.
 const eligibleVariant = `
   v.product_id = p.id
   AND v.variant_availability_state = 'found'
@@ -102,7 +92,6 @@ const eligibleProduct = `
   )
 `;
 
-// GET /api/public/cj/categories
 router.get("/categories", async (req, res) => {
   try {
     const result = await cataloguePool.query(`
@@ -110,8 +99,7 @@ router.get("/categories", async (req, res) => {
         COALESCE(c.group_name, 'Uncategorised') AS name,
         COUNT(*)::integer AS product_count
       FROM cj_products p
-      LEFT JOIN cj_categories c
-        ON c.category_id = p.category_id
+      LEFT JOIN cj_categories c ON c.category_id = p.category_id
       WHERE ${eligibleProduct}
       GROUP BY 1
       ORDER BY 1
@@ -123,13 +111,11 @@ router.get("/categories", async (req, res) => {
       paymentAllowed: false,
       categories: result.rows
     });
-
   } catch (error) {
     return failure(res, error);
   }
 });
 
-// GET /api/public/cj/products
 router.get("/products", async (req, res) => {
   const page = Number(req.query.page || 1);
   const limit = Number(req.query.limit || 20);
@@ -137,14 +123,9 @@ router.get("/products", async (req, res) => {
   const category = String(req.query.category || "").trim();
 
   if (
-    !Number.isSafeInteger(page) ||
-    page < 1 ||
-    page > 10000 ||
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > 40 ||
-    search.length > 100 ||
-    category.length > 200
+    !Number.isSafeInteger(page) || page < 1 || page > 10000 ||
+    !Number.isSafeInteger(limit) || limit < 1 || limit > 40 ||
+    search.length > 100 || category.length > 200
   ) {
     return res.status(400).json({
       success: false,
@@ -154,8 +135,7 @@ router.get("/products", async (req, res) => {
 
   const filters = `
     FROM cj_products p
-    LEFT JOIN cj_categories c
-      ON c.category_id = p.category_id
+    LEFT JOIN cj_categories c ON c.category_id = p.category_id
     WHERE ${eligibleProduct}
       AND (
         $1 = '' OR
@@ -172,7 +152,6 @@ router.get("/products", async (req, res) => {
 
   try {
     const params = [search, category];
-
     const count = await cataloguePool.query(
       `SELECT COUNT(*)::integer AS total ${filters}`,
       params
@@ -183,34 +162,21 @@ router.get("/products", async (req, res) => {
         p.id,
         p.name,
         CASE
-          WHEN p.image_url ~* '^https://'
-            THEN p.image_url
+          WHEN p.image_url ~* '^https://' THEN p.image_url
           ELSE NULL
         END AS image_url,
-
-        COALESCE(
-          c.category_name,
-          'Uncategorised'
-        ) AS category_name,
-
+        COALESCE(c.category_name, 'Uncategorised') AS category_name,
         (
           SELECT COUNT(*)::integer
           FROM cj_variants v
           WHERE ${eligibleVariant}
         ) AS variant_count
-
       ${filters}
-
       ORDER BY p.id
       LIMIT $3 OFFSET $4
-    `, [
-      ...params,
-      limit,
-      (page - 1) * limit
-    ]);
+    `, [...params, limit, (page - 1) * limit]);
 
     const total = count.rows[0].total;
-
     return res.json({
       success: true,
       browseOnly: true,
@@ -221,21 +187,14 @@ router.get("/products", async (req, res) => {
       totalPages: Math.ceil(total / limit),
       products: result.rows
     });
-
   } catch (error) {
     return failure(res, error);
   }
 });
 
-// GET /api/public/cj/products/:id
 router.get("/products/:id", async (req, res) => {
   const id = Number(req.params.id);
-
-  if (
-    !Number.isSafeInteger(id) ||
-    id < 1 ||
-    id > 2147483647
-  ) {
+  if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
     return res.status(400).json({
       success: false,
       error: "Invalid product ID."
@@ -247,24 +206,14 @@ router.get("/products/:id", async (req, res) => {
       SELECT
         p.id,
         p.name,
-
         CASE
-          WHEN p.image_url ~* '^https://'
-            THEN p.image_url
+          WHEN p.image_url ~* '^https://' THEN p.image_url
           ELSE NULL
         END AS image_url,
-
-        COALESCE(
-          c.category_name,
-          'Uncategorised'
-        ) AS category_name
-
+        COALESCE(c.category_name, 'Uncategorised') AS category_name
       FROM cj_products p
-      LEFT JOIN cj_categories c
-        ON c.category_id = p.category_id
-
-      WHERE p.id = $1
-        AND ${eligibleProduct}
+      LEFT JOIN cj_categories c ON c.category_id = p.category_id
+      WHERE p.id = $1 AND ${eligibleProduct}
     `, [id]);
 
     if (found.rowCount === 0) {
@@ -274,27 +223,21 @@ router.get("/products/:id", async (req, res) => {
       });
     }
 
-    // Display-only options. No supplier costs, warehouse inventory,
-    // CJ supplier IDs or payment metadata are returned.
     const variants = await cataloguePool.query(`
       SELECT
         v.id,
         v.variant_key,
-
         CASE
           WHEN v.variant_image_url ~* '^https://'
             THEN v.variant_image_url
           ELSE NULL
         END AS variant_image_url
-
       FROM cj_variants v
-
       WHERE v.product_id = $1
         AND v.variant_availability_state = 'found'
         AND v.variant_availability_checked_at IS NOT NULL
         AND v.stock_checked_at IS NOT NULL
         AND v.reported_stock_quantity > 0
-
       ORDER BY v.id
       LIMIT 100
     `, [id]);
@@ -306,9 +249,182 @@ router.get("/products/:id", async (req, res) => {
       product: found.rows[0],
       variants: variants.rows
     });
-
   } catch (error) {
     return failure(res, error);
+  }
+});
+
+// Freight quotations consume CJ API points. Limit public requests more
+// strictly than product browsing, plus a short global cooldown and cache.
+const quoteLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 12,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  handler: (req, res) => res.status(429).json({
+    success: false,
+    error: "Quotation limit reached. Please try again later."
+  })
+});
+
+const QUOTE_CACHE_MS = 90 * 1000;
+const quoteCache = new Map();
+let quoteInProgress = false;
+let nextQuoteAt = 0;
+
+router.post("/quote", quoteLimiter, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+
+  // Production requires a separate explicit opt-in for public CJ API usage.
+  if (
+    (process.env.NODE_ENV === "production" &&
+      process.env.YEARBE_CJ_PUBLIC_QUOTES !== "1") ||
+    !process.env.CJ_API_KEY
+  ) {
+    return res.status(503).json({
+      success: false,
+      error: "Delivery quotations are not available yet."
+    });
+  }
+
+  const {
+    variantId,
+    quantity = 1,
+    destination = "GB",
+    postcode = ""
+  } = req.body || {};
+
+  if (
+    !Number.isSafeInteger(variantId) || variantId < 1 || variantId > 2147483647 ||
+    !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 20 ||
+    typeof destination !== "string" || !/^[A-Z]{2}$/.test(destination) ||
+    typeof postcode !== "string" || postcode.length > 20 ||
+    (postcode.trim() !== "" && !/^[A-Za-z0-9][A-Za-z0-9 -]*$/.test(postcode.trim()))
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid product, quantity, country or postcode."
+    });
+  }
+
+  try {
+    // The browser supplies ONLY the local variant ID. SKU and supplier
+    // identity are loaded from the read-only live catalogue.
+    const found = await cataloguePool.query(`
+      SELECT v.sku
+      FROM cj_variants v
+      JOIN cj_products p ON p.id = v.product_id
+      WHERE v.id = $1
+        AND ${eligibleProduct}
+        AND ${eligibleVariant}
+        AND p.availability_checked_at >= NOW() - INTERVAL '24 hours'
+        AND p.variants_synced_at >= NOW() - INTERVAL '24 hours'
+        AND p.inventory_synced_at >= NOW() - INTERVAL '24 hours'
+        AND v.variant_availability_checked_at >= NOW() - INTERVAL '24 hours'
+        AND v.stock_checked_at >= NOW() - INTERVAL '24 hours'
+        AND v.sku IS NOT NULL
+        AND LENGTH(TRIM(v.sku)) > 0
+      LIMIT 1
+    `, [variantId]);
+
+    if (found.rowCount !== 1) {
+      return res.status(409).json({
+        success: false,
+        error: "This option needs an availability refresh before quoting."
+      });
+    }
+
+    const key = JSON.stringify([
+      variantId, quantity, destination, postcode.trim().toUpperCase()
+    ]);
+    const cached = quoteCache.get(key);
+
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.response);
+    }
+
+    if (quoteInProgress || Date.now() < nextQuoteAt) {
+      res.set("Retry-After", "6");
+      return res.status(429).json({
+        success: false,
+        error: "A delivery quote was just requested. Please try again shortly."
+      });
+    }
+
+    quoteInProgress = true;
+    nextQuoteAt = Date.now() + 6000;
+
+    try {
+      const quote = await getProductQuote({
+        sku: found.rows[0].sku,
+        variantId,
+        quantity,
+        destination,
+        postcode: postcode.trim(),
+        origin: "CN", // First release quotes from China only.
+        preferredMethod: "",
+        dbPool: cataloguePool
+      });
+
+      if (
+        quote.previewOnly !== true ||
+        quote.readOnly !== true ||
+        quote.quoteStatus !== "provisional" ||
+        quote.readyForPayment !== false ||
+        quote.paymentAllowed !== false ||
+        quote.finalRetailTaxVerified !== false ||
+        quote.shippingAndImportFeesVerified !== false ||
+        quote.finalCustomerPayablePence !== null ||
+        quote.stripePaymentIntentCreated !== false ||
+        quote.supplierOrderCreated !== false ||
+        !/^(0|[1-9]\d*)\.\d{2}$/.test(quote.sellingPriceGBP) ||
+        Number(quote.sellingPriceGBP) <= 0 ||
+        typeof quote.shippingMethod !== "string" ||
+        !quote.shippingMethod.trim()
+      ) {
+        throw new Error("Invalid provisional quotation response");
+      }
+
+      // Public response: NO supplier cost, profit, margin, warehouse
+      // quantities, underlying CJ variant ID, or internal evidence.
+      const response = {
+        success: true,
+        previewOnly: true,
+        quoteStatus: "provisional",
+        paymentAllowed: false,
+        readyForPayment: false,
+        finalCustomerPayablePence: null,
+        currency: "GBP",
+        quantity,
+        destination,
+        postcode: postcode.trim().toUpperCase(),
+        estimatedTotalGBP: quote.sellingPriceGBP,
+        shippingMethod: quote.shippingMethod,
+        transitTime: quote.transitTime,
+        requiresProcurement: quote.requiresProcurement === true,
+        origin: "CN",
+        checkedAt: new Date().toISOString(),
+        message: "Estimated item and CJ freight total; retail taxes, duties, final dispatch and delivery charges are not verified. Checkout is unavailable."
+      };
+
+      if (quoteCache.size >= 100) {
+        quoteCache.delete(quoteCache.keys().next().value);
+      }
+      quoteCache.set(key, {
+        response,
+        expiresAt: Date.now() + QUOTE_CACHE_MS
+      });
+
+      return res.json(response);
+    } finally {
+      quoteInProgress = false;
+    }
+  } catch (error) {
+    console.error("Public CJ quotation error:", error.message);
+    return res.status(503).json({
+      success: false,
+      error: "No valid delivery quotation is available for this option and destination. Check supplier costs and inventory freshness, then try again."
+    });
   }
 });
 

@@ -1,5 +1,5 @@
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import "./CJProductDetail.css";
 
@@ -9,6 +9,18 @@ const BASE = (
 ).replace(/\/+$/, "");
 const API = `${BASE}/api/public/cj`;
 
+const COUNTRIES = [
+  ["GB", "United Kingdom"],
+  ["US", "United States"],
+  ["CA", "Canada"],
+  ["AU", "Australia"],
+  ["DE", "Germany"],
+  ["FR", "France"],
+  ["NG", "Nigeria"],
+  ["IN", "India"],
+  ["ZA", "South Africa"]
+];
+
 export default function CJPublicProductDetail() {
   const { id } = useParams();
   const [product, setProduct] = useState(null);
@@ -16,6 +28,14 @@ export default function CJPublicProductDetail() {
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [quantity, setQuantity] = useState(1);
+  const [countrySelection, setCountrySelection] = useState("GB");
+  const [otherCountry, setOtherCountry] = useState("");
+  const [postcode, setPostcode] = useState("");
+  const [quote, setQuote] = useState(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteError, setQuoteError] = useState("");
+  const quoteController = useRef(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -27,9 +47,10 @@ export default function CJPublicProductDetail() {
 
     async function loadProduct() {
       try {
-        const response = await fetch(`${API}/products/${encodeURIComponent(id)}`, {
-          signal: controller.signal
-        });
+        const response = await fetch(
+          `${API}/products/${encodeURIComponent(id)}`,
+          { signal: controller.signal }
+        );
         const data = await response.json();
         if (
           !response.ok || data.success !== true ||
@@ -54,10 +75,99 @@ export default function CJPublicProductDetail() {
     return () => controller.abort();
   }, [id]);
 
+  // An estimate belongs ONLY to the exact options that were quoted.
+  // Cancel outdated browser requests when the selection changes.
+  useEffect(() => {
+    if (quoteController.current) {
+      quoteController.current.abort();
+      quoteController.current = null;
+    }
+    setQuoteLoading(false);
+    setQuote(null);
+    setQuoteError("");
+  }, [id, selectedId, quantity, countrySelection, otherCountry, postcode]);
+
+  useEffect(() => () => {
+    if (quoteController.current) quoteController.current.abort();
+  }, []);
+
   const selectedVariant = variants.find(
     variant => String(variant.id) === selectedId
   );
   const image = selectedVariant?.variant_image_url || product?.image_url;
+  const destination = countrySelection === "OTHER"
+    ? otherCountry.trim().toUpperCase()
+    : countrySelection;
+
+  async function calculateQuote(event) {
+    event.preventDefault();
+    if (
+      !selectedVariant || quoteLoading ||
+      !/^[A-Z]{2}$/.test(destination)
+    ) {
+      setQuoteError("Select a valid two-letter destination country code.");
+      return;
+    }
+
+    const controller = new AbortController();
+    quoteController.current = controller;
+    setQuoteLoading(true);
+    setQuote(null);
+    setQuoteError("");
+
+    const timeout = setTimeout(() => controller.abort(), 30000);
+
+    try {
+      const response = await fetch(`${API}/quote`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          variantId: Number(selectedVariant.id),
+          quantity,
+          destination,
+          postcode: postcode.trim()
+        }),
+        signal: controller.signal
+      });
+      const data = await response.json();
+
+      if (!response.ok || data.success !== true) {
+        throw new Error(data.error || "A quotation is not available.");
+      }
+      if (
+        data.previewOnly !== true ||
+        data.quoteStatus !== "provisional" ||
+        data.paymentAllowed !== false ||
+        data.readyForPayment !== false ||
+        data.finalCustomerPayablePence !== null ||
+        data.quantity !== quantity ||
+        data.destination !== destination ||
+        data.currency !== "GBP" ||
+        !/^(0|[1-9]\d*)\.\d{2}$/.test(data.estimatedTotalGBP) ||
+        Number(data.estimatedTotalGBP) <= 0 ||
+        typeof data.shippingMethod !== "string" ||
+        !data.shippingMethod.trim()
+      ) {
+        throw new Error("The quotation response was not valid.");
+      }
+
+      if (!controller.signal.aborted) setQuote(data);
+    } catch (err) {
+      if (quoteController.current === controller) {
+        setQuoteError(
+          controller.signal.aborted
+            ? "The request was interrupted or timed out. Please try again."
+            : err.message
+        );
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (quoteController.current === controller) {
+        quoteController.current = null;
+        setQuoteLoading(false);
+      }
+    }
+  }
 
   if (loading) {
     return <p className="cj-detail-message">Loading product...</p>;
@@ -90,31 +200,125 @@ export default function CJPublicProductDetail() {
             <p>Image unavailable</p>
           )}
         </div>
+
         <div className="cj-detail-information">
           <h1>{product.name}</h1>
           <p>{product.category_name}</p>
           <p className="cj-detail-preview" role="status">
-            Coming soon — this product cannot be ordered yet. Prices,
-            shipping and availability will be confirmed at launch.
+            Browse-only preview. Provisional delivery estimates are available,
+            but ordering and payment are not yet enabled.
           </p>
-          {variants.length > 0 && (
-            <>
-              <label htmlFor="public-cj-variant">View product option</label>
-              <select
-                id="public-cj-variant"
-                value={selectedId}
-                onChange={event => setSelectedId(event.target.value)}
-              >
-                {variants.map(variant => (
-                  <option key={variant.id} value={String(variant.id)}>
-                    {variant.variant_key || `Option ${variant.id}`}
-                  </option>
-                ))}
-              </select>
-            </>
+
+          <form onSubmit={calculateQuote}>
+            <label htmlFor="public-cj-variant">Product option</label>
+            <select
+              id="public-cj-variant"
+              value={selectedId}
+              disabled={variants.length === 0}
+              onChange={event => setSelectedId(event.target.value)}
+            >
+              {variants.length === 0 && (
+                <option value="">No options available</option>
+              )}
+              {variants.map(variant => (
+                <option key={variant.id} value={String(variant.id)}>
+                  {variant.variant_key || `Option ${variant.id}`}
+                </option>
+              ))}
+            </select>
+
+            <label htmlFor="public-cj-quantity">Quantity</label>
+            <select
+              id="public-cj-quantity"
+              value={quantity}
+              onChange={event => setQuantity(Number(event.target.value))}
+            >
+              {Array.from({ length: 20 }, (_, index) => (
+                <option key={index + 1} value={index + 1}>
+                  {index + 1}
+                </option>
+              ))}
+            </select>
+
+            <label htmlFor="public-cj-country">Delivery country</label>
+            <select
+              id="public-cj-country"
+              value={countrySelection}
+              onChange={event => setCountrySelection(event.target.value)}
+            >
+              {COUNTRIES.map(([code, name]) => (
+                <option key={code} value={code}>{name}</option>
+              ))}
+              <option value="OTHER">Another country</option>
+            </select>
+
+            {countrySelection === "OTHER" && (
+              <>
+                <label htmlFor="public-cj-other-country">
+                  Two-letter country code (for example, JP)
+                </label>
+                <input
+                  id="public-cj-other-country"
+                  type="text"
+                  maxLength={2}
+                  value={otherCountry}
+                  onChange={event => setOtherCountry(event.target.value.toUpperCase())}
+                  style={{ width: "100%", padding: 12, boxSizing: "border-box" }}
+                  required
+                />
+              </>
+            )}
+
+            <label htmlFor="public-cj-postcode">Postcode / ZIP (optional)</label>
+            <input
+              id="public-cj-postcode"
+              type="text"
+              maxLength={20}
+              value={postcode}
+              onChange={event => setPostcode(event.target.value)}
+              style={{ width: "100%", padding: 12, boxSizing: "border-box" }}
+              placeholder="Helps improve delivery estimates"
+            />
+
+            <button
+              type="submit"
+              className="cj-calculate-button"
+              disabled={!selectedVariant || quoteLoading}
+            >
+              {quoteLoading ? "Calculating..." : "Estimate price & delivery"}
+            </button>
+          </form>
+
+          {quoteError && (
+            <p className="cj-quote-error" role="alert">{quoteError}</p>
           )}
+
+          {quote && (
+            <div className="cj-quote-result" role="status">
+              <p className="cj-quote-note">Provisional total for {quote.quantity} item(s)</p>
+              <p className="cj-quote-price">£{quote.estimatedTotalGBP}</p>
+              <p>Includes estimated CJ freight; not the final checkout price.</p>
+              <p><strong>Shipping method:</strong> {quote.shippingMethod}</p>
+              <p>
+                <strong>Estimated transit:</strong>{" "}
+                {quote.transitTime || "Not specified by CJ"}
+              </p>
+              {quote.requiresProcurement && (
+                <p>Factory procurement and processing can add extra time.</p>
+              )}
+              <p className="cj-quote-note">
+                This estimate excludes unverified applicable retail VAT,
+                duties, customs or other delivery charges. Dispatch origin,
+                shipping availability and final payable amount are not confirmed.
+              </p>
+              <p className="cj-quote-note">
+                Checked: {new Date(quote.checkedAt).toLocaleString("en-GB")}
+              </p>
+            </div>
+          )}
+
           <button type="button" className="cj-detail-buy" disabled>
-            Not yet available to purchase
+            Purchasing not yet available
           </button>
           <p><Link to="/">See our available bedsheets</Link></p>
         </div>

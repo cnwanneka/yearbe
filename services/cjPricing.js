@@ -115,7 +115,10 @@ async function getProductQuote({
   quantity = 1,
   preferredMethod = "",
   origin = "CN",
-  postcode = ""
+  postcode = "",
+  // Existing local CJ preview still uses database/db.js. Public
+  // browsing explicitly injects its separate read-only yearbe_live pool.
+  dbPool = pool
 } = {}) {
   destination = iso2(destination);
   origin = iso2(origin);
@@ -134,8 +137,11 @@ async function getProductQuote({
       typeof postcode !== "string" || postcode.length > 30) {
     throw new Error("Invalid delivery information");
   }
+  if (!dbPool || typeof dbPool.query !== "function") {
+    throw new Error("Quotation database unavailable");
+  }
 
-  const result = await pool.query(`
+  const result = await dbPool.query(`
     SELECT
       v.cj_variant_id,
       v.sku,
