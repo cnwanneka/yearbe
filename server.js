@@ -10,6 +10,7 @@ const nodemailer = require("nodemailer");
 
 const cjCatalogue = require("./routes/cjCatalogue");
 const cjPublicCatalogue = require("./routes/cjPublicCatalogue");
+const cjPublicCheckoutReview = require("./routes/cjPublicCheckoutReview");
 const cjCheckoutPriceReview = require("./routes/cjCheckoutPriceReviewRoutes");
 const cjPaymentReconciliation = require("./routes/cjPaymentReconciliationRoutes");
 const addressLookup = require("./routes/addressLookup");
@@ -62,12 +63,14 @@ app.use(bodyParser.json());
 app.use("/api/addresses", addressLookup);
 app.use("/payment", bedsheetPayment);
 
-// Public, read-only CJ pages; never exposes supplier pricing or payments.
-// The public catalogue has its own production opt-in guard.
+// Public CJ checkout REVIEW only. No payment or supplier-order endpoints.
+app.use("/api/public/cj/checkout", cjPublicCheckoutReview);
+
+// Public browse-only CJ catalogue and provisional freight quotations.
 app.use("/api/public/cj", cjPublicCatalogue);
 
-// CJ checkout, pricing, evidence, and test-payment routes remain
-// local-only and development-only.
+// CJ payment, shipping evidence and payment-reconciliation tools
+// remain local-only and development-only.
 if (
   process.env.NODE_ENV !== "production" &&
   process.env.YEARBE_CATALOGUE_PREVIEW === "1"

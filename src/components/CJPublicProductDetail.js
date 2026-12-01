@@ -2,6 +2,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import "./CJProductDetail.css";
+import CJCheckoutReview from "./CJCheckoutReview";
 
 const BASE = (
   process.env.REACT_APP_PUBLIC_API_BASE_URL ||
@@ -315,6 +316,17 @@ export default function CJPublicProductDetail() {
                 Checked: {new Date(quote.checkedAt).toLocaleString("en-GB")}
               </p>
             </div>
+          )}
+
+          {quote && (
+            <CJCheckoutReview
+              key={`${selectedId}-${quantity}-${destination}-${postcode}`}
+              quote={quote}
+              variantId={selectedVariant?.id}
+              quantity={quantity}
+              destination={destination}
+              postcode={postcode}
+            />
           )}
 
           <button type="button" className="cj-detail-buy" disabled>
