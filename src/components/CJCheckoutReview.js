@@ -1,5 +1,6 @@
 
 import React, { useEffect, useRef, useState } from "react";
+import CJDeliveryAddress from "./CJDeliveryAddress";
 
 const BASE = (
   process.env.REACT_APP_PUBLIC_API_BASE_URL ||
@@ -8,7 +9,7 @@ const BASE = (
 const CHECKOUT_API = `${BASE}/api/public/cj/checkout`;
 const FULFILMENT_API = `${BASE}/api/public/cj/fulfilment`;
 
-// No card collection or supplier order. Both actions are review-only.
+// No card collection or supplier order. All steps are review-only.
 export default function CJCheckoutReview({
   quote,
   variantId,
@@ -25,7 +26,6 @@ export default function CJCheckoutReview({
   const reviewController = useRef(null);
   const planController = useRef(null);
 
-  // Any new supplier estimate invalidates the displayed checkout review.
   useEffect(() => {
     if (reviewController.current) reviewController.current.abort();
     if (planController.current) planController.current.abort();
@@ -207,23 +207,32 @@ export default function CJCheckoutReview({
       )}
 
       {plan && (
-        <div className="cj-quote-result" role="status">
-          <h3>CJ supplier-order plan saved</h3>
-          <p><strong>Yearbe supplier reference:</strong> {plan.orderNumber}</p>
-          <p><strong>Status:</strong> Blocked pending compliance and payment</p>
-          <p><strong>Destination:</strong> {plan.destination}</p>
-          <p><strong>Shipping:</strong> {plan.shippingMethod}</p>
-          <p><strong>Provisional total:</strong> £{plan.estimatedTotalGBP}</p>
-          {plan.reused && <p>The existing plan was reused; no duplicate was created.</p>}
-          <p><strong>Still required:</strong></p>
-          <ul>
-            {plan.blockers.map((reason, i) => <li key={i}>{reason}</li>)}
-          </ul>
-          <p className="cj-quote-note">
-            No supplier order, payment, shipment or stock reservation exists.
-            This record is for preparation only.
-          </p>
-        </div>
+        <>
+          <div className="cj-quote-result" role="status">
+            <h3>CJ supplier-order plan saved</h3>
+            <p><strong>Yearbe supplier reference:</strong> {plan.orderNumber}</p>
+            <p><strong>Status:</strong> Blocked pending compliance and payment</p>
+            <p><strong>Destination:</strong> {plan.destination}</p>
+            <p><strong>Shipping:</strong> {plan.shippingMethod}</p>
+            <p><strong>Provisional total:</strong> £{plan.estimatedTotalGBP}</p>
+            {plan.reused && <p>The existing plan was reused; no duplicate was created.</p>}
+            <p><strong>Still required:</strong></p>
+            <ul>
+              {plan.blockers.map((reason, i) => <li key={i}>{reason}</li>)}
+            </ul>
+            <p className="cj-quote-note">
+              No supplier order, payment, shipment or stock reservation exists.
+              This record is for preparation only.
+            </p>
+          </div>
+          <CJDeliveryAddress
+            key={review.checkoutId}
+            review={review}
+            plan={plan}
+            destination={destination}
+            postcode={postcode}
+          />
+        </>
       )}
     </section>
   );
