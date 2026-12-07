@@ -11,7 +11,7 @@ function valid(item) {
     typeof item.destination === "string" && /^[A-Z]{2}$/.test(item.destination) &&
     typeof item.shippingMethod === "string" && item.shippingMethod.length > 0 &&
     typeof item.estimatedTotalGBP === "string" &&
-    /^(0|[1-9]\\d*)\\.\\d{2}$/.test(item.estimatedTotalGBP) &&
+    /^(0|[1-9]\d*)\.\d{2}$/.test(item.estimatedTotalGBP) &&
     Number(item.estimatedTotalGBP) > 0;
 }
 
