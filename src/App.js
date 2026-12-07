@@ -22,6 +22,7 @@ import CJCatalogue from "./components/CJCatalogue";
 import CJProductDetail from "./components/CJProductDetail";
 import CJPublicCatalogue from "./components/CJPublicCatalogue";
 import CJPublicProductDetail from "./components/CJPublicProductDetail";
+import CJPublicBasket from "./components/CJPublicBasket";
 
 const stripeKey = process.env.REACT_APP_STRIPE_KEY;
 const stripePromise = stripeKey ? loadStripe(stripeKey) : null;
@@ -43,6 +44,7 @@ function App() {
               {/* Public browse-only CJ shop: no quote or checkout actions. */}
               <Route path="/shop" element={<CJPublicCatalogue />} />
               <Route path="/shop/:id" element={<CJPublicProductDetail />} />
+              <Route path="/shop/basket" element={<CJPublicBasket />} />
 
               {/* Existing private/local CJ development workflow unchanged. */}
               {process.env.NODE_ENV === "development" && (
