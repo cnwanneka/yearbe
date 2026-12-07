@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import CJStripeSandboxCheckout from "./CJStripeSandboxCheckout";
 import {
   readPublicCJBasket,
   removePublicCJBasketItem,
@@ -199,8 +200,17 @@ export default function CJPublicBasket() {
             must apply to the actual shipping route. Yearbe retail VAT
             and final delivered pricing are not confirmed here.
           </p>
+          {process.env.NODE_ENV === "development" && serverEstimate && (
+            <CJStripeSandboxCheckout
+              key={serverEstimate.checkedAt}
+              items={items}
+              destination={items[0].destination}
+              postcode={postcode}
+            />
+          )}
           <button type="button" disabled>
-            Stripe checkout — not available until final review
+            Live Stripe checkout — unavailable until taxes, shipping
+            and fulfilment have been approved
           </button>
           <p><Link to="/shop">Continue shopping</Link></p>
         </>
