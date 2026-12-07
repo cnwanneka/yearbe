@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   readPublicCJBasket,
@@ -6,11 +6,30 @@ import {
   PUBLIC_CJ_BASKET_EVENT
 } from "./cjPublicBasketStore";
 
+const BASE = (
+  process.env.REACT_APP_PUBLIC_API_BASE_URL ||
+  (process.env.NODE_ENV === "development" ? "http://localhost:3001" : "")
+).replace(/\\/+$/, "");
+
 export default function CJPublicBasket() {
   const [items, setItems] = useState(readPublicCJBasket);
+  const [postcode, setPostcode] = useState("");
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const [serverEstimate, setServerEstimate] = useState(null);
+  const requestRef = useRef(null);
+
+  useEffect(() => () => {
+    if (requestRef.current) requestRef.current.abort();
+  }, []);
 
   useEffect(() => {
-    const sync = () => setItems(readPublicCJBasket());
+    const sync = () => {
+      if (requestRef.current) requestRef.current.abort();
+      setServerEstimate(null);
+      setError("");
+      setItems(readPublicCJBasket());
+    };
     window.addEventListener(PUBLIC_CJ_BASKET_EVENT, sync);
     window.addEventListener("storage", sync);
     return () => {
@@ -25,7 +44,73 @@ export default function CJPublicBasket() {
     (sum, item) => sum + Math.round(Number(item.estimatedTotalGBP) * 100), 0
   );
 
+  const allHaveSamePostcode = items.every(
+    item => !item.postcode || item.postcode.trim().toUpperCase() === postcode.trim().toUpperCase()
+  );
+
+  async function refreshEstimate() {
+    if (!combined || !allHaveSamePostcode || !items.length || working) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setWorking(true);
+    setError("");
+    setServerEstimate(null);
+    const timeout = setTimeout(() => controller.abort(), 60000);
+    try {
+      const response = await fetch(`${BASE}/api/public/cj/basket/estimate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          destination: items[0].destination,
+          postcode: postcode.trim(),
+          items: items.map(item => ({
+            variantId: item.variantId,
+            quantity: item.quantity,
+            shippingMethod: item.shippingMethod
+          }))
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.success !== true) {
+        throw new Error(data.error || "Unable to refresh basket estimate.");
+      }
+      if (
+        data.previewOnly !== true || data.paymentAllowed !== false ||
+        data.readyForPayment !== false ||
+        data.finalCustomerPayablePence !== null ||
+        data.combinedFreightVerified !== false ||
+        data.finalRetailTaxVerified !== false ||
+        data.stripePaymentIntentCreated !== false ||
+        data.supplierOrderCreated !== false ||
+        data.currency !== "GBP" || data.destination !== items[0].destination ||
+        !Array.isArray(data.lines) || data.lines.length !== items.length ||
+        !/^(0|[1-9]\\d*)\\.\\d{2}$/.test(data.estimatedTotalGBP)
+      ) {
+        throw new Error("The basket estimate response was invalid.");
+      }
+      if (!controller.signal.aborted) {
+        setServerEstimate(data);
+      }
+    } catch (err) {
+      if (requestRef.current === controller) {
+        setError(controller.signal.aborted
+          ? "The basket quote request timed out or was cancelled."
+          : err.message);
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setWorking(false);
+      }
+    }
+  }
+
   function remove(id) {
+    if (requestRef.current) requestRef.current.abort();
+    setServerEstimate(null);
+    setError("");
     removePublicCJBasketItem(id);
     setItems(readPublicCJBasket());
   }
@@ -68,6 +153,45 @@ export default function CJPublicBasket() {
             Items have different delivery countries. A future combined
             checkout will require one delivery destination.
           </p>}
+          <label htmlFor="cj-public-postcode">
+            Delivery postcode / ZIP (required for the UK)
+          </label>
+          <div>
+            <input
+              id="cj-public-postcode"
+              value={postcode}
+              maxLength={20}
+              placeholder="e.g. SW1A 1AA"
+              onChange={event => {
+                if (requestRef.current) requestRef.current.abort();
+                setPostcode(event.target.value.toUpperCase());
+                setServerEstimate(null);
+                setError("");
+              }}
+              style={{ padding: 10, maxWidth: "100%" }}
+            />
+          </div>
+          {!allHaveSamePostcode && (
+            <p role="alert">Your item quotes used a different postcode.
+              You can reselect the item and obtain a matching quote.</p>
+          )}
+          <button
+            type="button"
+            disabled={working || !combined || !allHaveSamePostcode ||
+              (items[0].destination === "GB" && !postcode.trim())}
+            onClick={refreshEstimate}
+            style={{ marginTop: 12, padding: "10px 16px" }}
+          >
+            {working ? "Recalculating..." : "Refresh basket estimate"}
+          </button>
+          {error && <p role="alert">{error}</p>}
+          {serverEstimate && (
+            <section role="status" aria-label="Server refreshed basket estimate">
+              <h2>Server-refreshed estimate: £{serverEstimate.estimatedTotalGBP}</h2>
+              <p>{serverEstimate.message}</p>
+              <p>Checked: {new Date(serverEstimate.checkedAt).toLocaleString("en-GB")}</p>
+            </section>
+          )}
           <p>
             This is a sum of individual provisional quotes, not a combined
             shipping quotation or a final amount payable. CJ advises that
