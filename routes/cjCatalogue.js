@@ -653,5 +653,8 @@ router.use(
   require("./cjProductEvidenceRoutes")
 );
 
+// Sandbox only. This router is already protected by the local-preview IP gate.
+router.use("/stripe-sandbox", require("./cjStripeSandbox"));
+
 module.exports = router;
 
