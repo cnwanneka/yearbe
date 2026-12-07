@@ -176,10 +176,21 @@ router.post("/status", async (req, res) => {
       intent.metadata?.checkout_id !== checkoutId.toLowerCase()) {
       return res.status(404).json({success:false,error:"Sandbox intent unavailable."});
     }
+    const authorised = intent.status === "requires_capture";
+    // Release the test authorisation immediately; never capture it.
+    if (authorised) {
+      const cancelled = await stripe.paymentIntents.cancel(intent.id, {
+        cancellation_reason: "requested_by_customer"
+      });
+      if (cancelled.livemode !== false || cancelled.status !== "canceled") {
+        throw new Error("Sandbox cancellation could not be verified.");
+      }
+    }
     return res.json({
-      success:true, sandboxOnly:true, status:intent.status,
-      authorised:intent.status === "requires_capture",
-      captured:false, supplierOrderCreated:false, paymentAllowed:false
+      success:true, sandboxOnly:true,
+      status: authorised ? "cancelled_after_test_authorisation" : intent.status,
+      authorised, captured:false, supplierOrderCreated:false,
+      paymentAllowed:false
     });
   } catch(e) {
     return res.status(503).json({success:false,error:"Unable to verify sandbox status."});
