@@ -404,7 +404,7 @@ router.post("/quote", quoteLimiter, async (req, res) => {
         requiresProcurement: quote.requiresProcurement === true,
         origin: "CN",
         checkedAt: new Date().toISOString(),
-        message: "Estimated item and CJ freight total; retail taxes, duties, final dispatch and delivery charges are not verified. Checkout is unavailable."
+        message: "Provisional product and freight estimate. CJ says CJPacket Ordinary is generally DDP to Great Britain, but route coverage and Yearbe retail VAT remain unconfirmed. Payment is unavailable."
       };
 
       if (quoteCache.size >= 100) {
