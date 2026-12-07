@@ -3,6 +3,7 @@
 // Independent, localhost-only Stripe TEST authorisation. It is NEVER a sale.
 const express = require("express");
 const crypto = require("node:crypto");
+const rateLimit = require("express-rate-limit");
 const pool = require("../database/db");
 const { getProductQuote } = require("../services/cjPricing");
 const router = express.Router();
@@ -15,6 +16,13 @@ function enabled() {
     String(process.env.STRIPE_SECRET_KEY || "").startsWith("sk_test_");
 }
 const stripe = enabled() ? require("stripe")(process.env.STRIPE_SECRET_KEY) : null;
+
+router.use(rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8,
+  standardHeaders: "draft-7",
+  legacyHeaders: false
+}));
 
 router.use((req, res, next) => {
   res.set("Cache-Control", "no-store");
