@@ -1,0 +1,180 @@
+"use strict";
+
+// Independent, localhost-only Stripe TEST authorisation. It is NEVER a sale.
+const express = require("express");
+const crypto = require("node:crypto");
+const pool = require("../database/db");
+const { getProductQuote } = require("../services/cjPricing");
+const router = express.Router();
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const GBP = /^(0|[1-9]\d*)\.\d{2}$/;
+
+function enabled() {
+  return process.env.NODE_ENV !== "production" &&
+    process.env.YEARBE_CATALOGUE_PREVIEW === "1" &&
+    String(process.env.STRIPE_SECRET_KEY || "").startsWith("sk_test_");
+}
+const stripe = enabled() ? require("stripe")(process.env.STRIPE_SECRET_KEY) : null;
+
+router.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  if (!enabled() || !stripe ||
+    !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) {
+    return res.status(503).json({ success: false, error: "Local test mode only." });
+  }
+  next();
+});
+
+function valid(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+    Object.keys(body).some(k => !["checkoutId", "items", "destination", "postcode"].includes(k))) return false;
+  if (!UUID.test(body.checkoutId || "") ||
+    !Array.isArray(body.items) || body.items.length < 1 || body.items.length > 5 ||
+    !/^[A-Z]{2}$/.test(body.destination || "") ||
+    typeof body.postcode !== "string" || body.postcode.length > 20 ||
+    (body.destination === "GB" && !/^(?!BT|JE|GY|IM)(?:GIR\s?0AA|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})$/i.test(body.postcode.trim())) ||
+    (body.postcode.trim() && !/^[A-Za-z0-9][A-Za-z0-9 -]*$/.test(body.postcode.trim()))) return false;
+  const ids = new Set();
+  return body.items.every(i => {
+    if (!i || typeof i !== "object" || Array.isArray(i) ||
+      Object.keys(i).some(k => !["variantId", "quantity", "shippingMethod"].includes(k)) ||
+      !Number.isSafeInteger(i.variantId) || i.variantId < 1 || i.variantId > 2147483647 ||
+      ids.has(i.variantId) ||
+      !Number.isInteger(i.quantity) || i.quantity < 1 || i.quantity > 20 ||
+      typeof i.shippingMethod !== "string" ||
+      !i.shippingMethod.trim() || i.shippingMethod.length > 100) return false;
+    ids.add(i.variantId);
+    return true;
+  });
+}
+let running = false;
+let nextAt = 0;
+
+router.post("/prepare", async (req, res) => {
+  if (!valid(req.body)) return res.status(400).json({
+    success: false, error: "Invalid CJ sandbox basket."
+  });
+  if (running || Date.now() < nextAt) {
+    res.set("Retry-After", "10");
+    return res.status(429).json({ success: false, error: "Sandbox quote is busy." });
+  }
+  running = true;
+  nextAt = Date.now() + 10000;
+  try {
+    const { checkoutId, items, destination, postcode } = req.body;
+    const records = await pool.query(
+      "SELECT v.id, v.sku FROM cj_variants v JOIN cj_products p ON p.id=v.product_id " +
+      "WHERE v.id=ANY($1::integer[]) AND p.status='draft' " +
+      "AND p.availability_state='found' " +
+      "AND p.availability_checked_at>=NOW()-INTERVAL '24 hours' " +
+      "AND p.variants_synced_at>=NOW()-INTERVAL '24 hours' " +
+      "AND p.inventory_synced_at>=NOW()-INTERVAL '24 hours' " +
+      "AND v.variant_availability_state='found' " +
+      "AND v.variant_availability_checked_at>=NOW()-INTERVAL '24 hours' " +
+      "AND v.stock_checked_at>=NOW()-INTERVAL '24 hours' " +
+      "AND v.cost_gbp_updated_at>=NOW()-INTERVAL '72 hours' " +
+      "AND v.reported_stock_quantity>0 AND v.supplier_price_usd>0 " +
+      "AND v.cost_gbp>0 AND v.usd_to_gbp_rate>0",
+      [items.map(i => i.variantId)]
+    );
+    if (records.rowCount !== items.length) {
+      return res.status(409).json({
+        success: false, error: "Refresh CJ stock and supplier prices first."
+      });
+    }
+    const sku = new Map(records.rows.map(r => [r.id, r.sku]));
+    let amountPence = 0;
+    for (const item of items) {
+      const q = await getProductQuote({
+        sku: sku.get(item.variantId),
+        variantId: item.variantId,
+        quantity: item.quantity,
+        destination,
+        postcode: postcode.trim().toUpperCase(),
+        preferredMethod: item.shippingMethod.trim(),
+        origin: "CN",
+        dbPool: pool
+      });
+      if (!q || q.previewOnly !== true || q.readOnly !== true ||
+        q.paymentAllowed !== false || q.readyForPayment !== false ||
+        q.quoteStatus !== "provisional" || q.finalRetailTaxVerified !== false ||
+        q.shippingAndImportFeesVerified !== false ||
+        q.finalCustomerPayablePence !== null ||
+        q.stripePaymentIntentCreated !== false || q.supplierOrderCreated !== false ||
+        q.currency !== "GBP" || q.destination !== destination ||
+        q.quantity !== item.quantity ||
+        q.shippingMethod !== item.shippingMethod.trim() ||
+        typeof q.sellingPriceGBP !== "string" || !GBP.test(q.sellingPriceGBP)) {
+        throw new Error("Invalid provisional supplier quote.");
+      }
+      amountPence += Number(q.sellingPriceGBP.replace(".", ""));
+      if (!Number.isSafeInteger(amountPence) || amountPence < 1 ||
+        amountPence > 100000000) throw new Error("Invalid sandbox amount.");
+    }
+    const fingerprint = crypto.createHash("sha256")
+      .update(JSON.stringify({items: [...items].sort((a,b)=>a.variantId-b.variantId),
+        destination, postcode: postcode.trim().toUpperCase()}))
+      .digest("hex");
+
+    // Stripe test-only; manual capture prevents automatic capture.
+    // Never record this as a CJ paid order or trigger supplier fulfilment.
+    const intent = await stripe.paymentIntents.create({
+      amount: amountPence, currency: "gbp",
+      payment_method_types: ["card"], capture_method: "manual",
+      description: "Yearbe CJ SANDBOX - no sale, no capture, no fulfilment",
+      metadata: {
+        source: "yearbe_cj_sandbox",
+        checkout_id: checkoutId.toLowerCase(),
+        selection_hash: fingerprint
+      }
+    }, {idempotencyKey: "yearbe-cj-sandbox-" + checkoutId.toLowerCase()});
+
+    if (intent.livemode !== false || intent.capture_method !== "manual" ||
+      intent.amount !== amountPence || intent.currency !== "gbp" ||
+      intent.metadata?.selection_hash !== fingerprint ||
+      intent.metadata?.checkout_id !== checkoutId.toLowerCase() ||
+      intent.metadata?.source !== "yearbe_cj_sandbox" ||
+      !intent.client_secret) {
+      throw new Error("Stripe test intent does not match the verified basket.");
+    }
+    return res.json({
+      success: true, sandboxOnly: true, livemode: false,
+      paymentAllowed: false, supplierOrderCreated: false,
+      captureMethod: "manual", checkoutId,
+      intentId: intent.id, clientSecret: intent.client_secret,
+      amountPence, currency: "GBP",
+      estimatedTotalGBP: (amountPence/100).toFixed(2),
+      combinedFreightVerified: false, finalRetailTaxVerified: false,
+      message: "TEST authorisation only. Not a retail price, customer payment or CJ order."
+    });
+  } catch (e) {
+    console.error("CJ Stripe sandbox:", e.message);
+    return res.status(503).json({ success: false,
+      error: "Unable to prepare Stripe sandbox. Check local CJ and Stripe test setup." });
+  } finally {
+    running = false;
+  }
+});
+
+router.post("/status", async (req, res) => {
+  const {intentId, checkoutId} = req.body || {};
+  if (!/^pi_[A-Za-z0-9]+$/.test(intentId || "") || !UUID.test(checkoutId || "")) {
+    return res.status(400).json({success:false,error:"Invalid sandbox reference."});
+  }
+  try {
+    const intent = await stripe.paymentIntents.retrieve(intentId);
+    if (intent.livemode !== false || intent.capture_method !== "manual" ||
+      intent.metadata?.source !== "yearbe_cj_sandbox" ||
+      intent.metadata?.checkout_id !== checkoutId.toLowerCase()) {
+      return res.status(404).json({success:false,error:"Sandbox intent unavailable."});
+    }
+    return res.json({
+      success:true, sandboxOnly:true, status:intent.status,
+      authorised:intent.status === "requires_capture",
+      captured:false, supplierOrderCreated:false, paymentAllowed:false
+    });
+  } catch(e) {
+    return res.status(503).json({success:false,error:"Unable to verify sandbox status."});
+  }
+});
+module.exports = router;
