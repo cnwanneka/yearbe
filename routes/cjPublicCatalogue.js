@@ -528,7 +528,7 @@ router.post("/quote", quoteLimiter, async (req, res) => {
          quote.quantity !== item.quantity || quote.destination !== destination ||
          quote.shippingMethod !== item.shippingMethod.trim() ||
          typeof quote.sellingPriceGBP !== "string" ||
-         !/^(0|[1-9]\\d*)\\.\\d{2}$/.test(quote.sellingPriceGBP)
+         !/^(0|[1-9]\d*)\.\d{2}$/.test(quote.sellingPriceGBP)
        ) {
          throw new Error("A supplier estimate could not be verified.");
        }
