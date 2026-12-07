@@ -9,7 +9,7 @@ import {
 const BASE = (
   process.env.REACT_APP_PUBLIC_API_BASE_URL ||
   (process.env.NODE_ENV === "development" ? "http://localhost:3001" : "")
-).replace(/\\/+$/, "");
+).replace(/\/+$/, "");
 
 export default function CJPublicBasket() {
   const [items, setItems] = useState(readPublicCJBasket);
@@ -85,7 +85,7 @@ export default function CJPublicBasket() {
         data.supplierOrderCreated !== false ||
         data.currency !== "GBP" || data.destination !== items[0].destination ||
         !Array.isArray(data.lines) || data.lines.length !== items.length ||
-        !/^(0|[1-9]\\d*)\\.\\d{2}$/.test(data.estimatedTotalGBP)
+        !/^(0|[1-9]\d*)\.\d{2}$/.test(data.estimatedTotalGBP)
       ) {
         throw new Error("The basket estimate response was invalid.");
       }
