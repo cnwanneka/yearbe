@@ -578,4 +578,58 @@ router.post("/quote", quoteLimiter, async (req, res) => {
    }
  });
 
+
+// Separate MULTI-ITEM freight trial. It does not replace existing basket estimates
+// or the independent Stripe sandbox and cannot approve a customer checkout.
+const { combinedBasketPreview } = require("../services/cjCombinedBasketPreview");
+const combinedLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 3,
+  standardHeaders: "draft-7",
+  legacyHeaders: false
+});
+let combinedBusy = false;
+router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if ((process.env.NODE_ENV === "production" &&
+       process.env.YEARBE_CJ_PUBLIC_QUOTES !== "1") || !process.env.CJ_API_KEY) {
+    return res.status(503).json({
+      success: false, error: "Combined CJ freight trial is unavailable."
+    });
+  }
+  const body = req.body;
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).some(k => !["items", "destination", "postcode"].includes(k))) {
+    return res.status(400).json({ success: false, error: "Invalid combined basket request." });
+  }
+  if (combinedBusy || basketBusy || quoteInProgress ||
+      Date.now() < basketNextAt || Date.now() < nextQuoteAt) {
+    res.set("Retry-After", "10");
+    return res.status(429).json({ success: false,
+      error: "A CJ quotation is already running. Please try shortly." });
+  }
+  combinedBusy = true;
+  basketNextAt = Date.now() + 10000;
+  try {
+    const quote = await combinedBasketPreview({
+      items: body.items,
+      destination: body.destination,
+      postcode: body.postcode,
+      dbPool: cataloguePool
+    });
+    return res.json(quote);
+  } catch (error) {
+    console.error("CJ combined freight preview:", error.message);
+    const invalid = /Combined freight trial requires/.test(error.message);
+    return res.status(invalid ? 400 : 503).json({
+      success: false,
+      error: invalid
+        ? "Combined basket requires 2-5 different products with the same shipping method and destination."
+        : "No valid combined CJ freight estimate is available. Individual estimates remain provisional."
+    });
+  } finally {
+    combinedBusy = false;
+  }
+});
+
 module.exports = router;
