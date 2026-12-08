@@ -1,0 +1,140 @@
+"use strict";
+
+// A SINGLE multi-product CJ freight trial. Preview only, never a checkout price.
+// Supplier freight trial does not establish that the items can be packed together.
+const { cjRequest } = require("./cjApi");
+const AGE_24H = 24 * 3600000;
+const AGE_72H = 72 * 3600000;
+const DENOMINATOR = 1 - 0.30 - 0.0515;
+const MONEY = /^(0|[1-9]\d*)(?:\.\d{1,6})?$/;
+
+function fresh(value, age) {
+  const timestamp = new Date(value).getTime();
+  const delta = Date.now() - timestamp;
+  return Number.isFinite(delta) && delta >= 0 && delta <= age;
+}
+function validAmount(value) {
+  return value !== null && value !== undefined &&
+    MONEY.test(String(value)) && Number.isFinite(Number(value)) &&
+    Number(value) >= 0 && Number(value) < 1000000;
+}
+function availableFromChina(raw, qty) {
+  if (!Array.isArray(raw)) return false;
+  return raw.some(entry =>
+    entry && entry.countryCode === "CN" &&
+    (
+      (Number.isSafeInteger(entry.factoryInventory) &&
+       entry.factoryInventory >= qty) ||
+      ((entry.verifiedWarehouse === 1 || entry.verifiedWarehouse === "1") &&
+       Number.isSafeInteger(entry.cjInventory) &&
+       entry.cjInventory >= qty &&
+       (!Array.isArray(entry.stock) || !entry.stock.length ||
+         entry.stock.some(s => Number.isSafeInteger(s?.inventory) && s.inventory >= qty)))
+    )
+  );
+}
+
+async function combinedBasketPreview({
+  items, destination, postcode, dbPool, requester = cjRequest
+}) {
+  if (!Array.isArray(items) || items.length < 2 || items.length > 5 ||
+      !/^[A-Z]{2}$/.test(destination) ||
+      typeof postcode !== "string" || postcode.length > 20 ||
+      (destination === "GB" && !postcode.trim()) ||
+      (postcode.trim() && !/^[A-Za-z0-9][A-Za-z0-9 -]*$/.test(postcode.trim())) ||
+      items.some(i => !i || !Number.isSafeInteger(i.variantId) ||
+        i.variantId < 1 || !Number.isSafeInteger(i.quantity) ||
+        i.quantity < 1 || i.quantity > 20 ||
+        typeof i.shippingMethod !== "string" ||
+        !i.shippingMethod.trim() || i.shippingMethod.length > 100) ||
+      new Set(items.map(i => i.variantId)).size !== items.length ||
+      new Set(items.map(i => i.shippingMethod.trim())).size !== 1) {
+    throw new Error("Combined freight trial requires 2-5 distinct variants sharing a shipping method and destination.");
+  }
+  const ids = items.map(i => i.variantId);
+  const result = await dbPool.query(
+    "SELECT v.id, v.cj_variant_id, v.cost_gbp, v.usd_to_gbp_rate, " +
+    "v.warehouse_inventory, v.stock_checked_at, v.cost_gbp_updated_at, " +
+    "v.variant_availability_state, v.variant_availability_checked_at, " +
+    "p.status, p.availability_state, p.availability_checked_at, " +
+    "p.variants_synced_at, p.inventory_synced_at " +
+    "FROM cj_variants v JOIN cj_products p ON p.id=v.product_id " +
+    "WHERE v.id=ANY($1::integer[])",
+    [ids]
+  );
+  if (result.rows.length !== items.length) {
+    throw new Error("A CJ variant is unavailable");
+  }
+  const records = new Map(result.rows.map(r => [r.id, r]));
+  let supplierPence = 0;
+  let currencyRate = null;
+  const products = [];
+  for (const item of items) {
+    const r = records.get(item.variantId);
+    if (!r || r.status !== "draft" || r.availability_state !== "found" ||
+        r.variant_availability_state !== "found" || !r.cj_variant_id ||
+        !fresh(r.availability_checked_at, AGE_24H) ||
+        !fresh(r.variants_synced_at, AGE_24H) ||
+        !fresh(r.inventory_synced_at, AGE_24H) ||
+        !fresh(r.variant_availability_checked_at, AGE_24H) ||
+        !fresh(r.stock_checked_at, AGE_24H) ||
+        !fresh(r.cost_gbp_updated_at, AGE_72H) ||
+        !validAmount(r.cost_gbp) || Number(r.cost_gbp) <= 0 ||
+        !validAmount(r.usd_to_gbp_rate) || Number(r.usd_to_gbp_rate) <= 0 ||
+        !availableFromChina(r.warehouse_inventory, item.quantity)) {
+      throw new Error("A CJ variant has stale pricing or no qualifying sourcing candidate");
+    }
+    const rate = Number(r.usd_to_gbp_rate);
+    if (currencyRate !== null && Math.abs(currencyRate - rate) > 0.000001) {
+      throw new Error("Basket variants have inconsistent GBP exchange rates");
+    }
+    currencyRate = rate;
+    supplierPence += Math.round(Number(r.cost_gbp) * 100) * item.quantity;
+    products.push({ vid: String(r.cj_variant_id), quantity: item.quantity });
+  }
+  const options = await requester("/logistic/freightCalculate", "POST", {
+    startCountryCode: "CN",
+    endCountryCode: destination,
+    ...(postcode.trim() ? { zip: postcode.trim() } : {}),
+    products
+  });
+  if (!Array.isArray(options)) {
+    throw new Error("CJ combined freight trial is unavailable");
+  }
+  const shippingMethod = items[0].shippingMethod.trim();
+  const match = options.find(o => o && o.logisticName === shippingMethod);
+  if (!match) throw new Error("Selected shipping method unavailable for the complete basket");
+  // Do not treat a missing/blank fee as zero.
+  const shippingRaw = match.totalPostageFee ?? match.logisticPrice;
+  if (!validAmount(shippingRaw)) throw new Error("Combined freight trial has no valid fee");
+  const shippingGBP = Math.round(Number(shippingRaw) * currencyRate * 100);
+  const costsPence = supplierPence + shippingGBP;
+  const estimatedPence = Math.ceil((costsPence / 100 + 0.20) / DENOMINATOR * 100);
+  if (!Number.isSafeInteger(estimatedPence) || estimatedPence < 1 ||
+      estimatedPence > 100000000) {
+    throw new Error("Combined estimate is outside the allowed range");
+  }
+  return {
+    success: true,
+    previewOnly: true,
+    quoteStatus: "provisional",
+    paymentAllowed: false,
+    readyForPayment: false,
+    finalCustomerPayablePence: null,
+    finalRetailTaxVerified: false,
+    combinedFreightTrialAvailable: true,
+    combinedFreightVerified: false,
+    parcelConsolidationConfirmed: false,
+    stripePaymentIntentCreated: false,
+    supplierOrderCreated: false,
+    destination,
+    postcode: postcode.trim().toUpperCase(),
+    currency: "GBP",
+    shippingMethod,
+    transitTime: match.logisticAging ?? null,
+    estimatedTotalGBP: (estimatedPence / 100).toFixed(2),
+    checkedAt: new Date().toISOString(),
+    message: "Single CJ multi-item freight trial. Shared packaging, DDP applicability, UK retail VAT and final customer total are unverified. Payment remains disabled."
+  };
+}
+module.exports = { combinedBasketPreview };
