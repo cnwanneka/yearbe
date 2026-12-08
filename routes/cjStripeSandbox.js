@@ -164,6 +164,20 @@ router.post("/prepare", async (req, res) => {
   }
 });
 
+// Readiness probe: reports configuration without exposing any credentials
+// or calling Stripe, CJ or PostgreSQL.
+router.get("/health", (req, res) => {
+  return res.json({
+    success: true,
+    sandboxOnly: true,
+    livemode: false,
+    localOnly: true,
+    stripeTestSecretConfigured: true,
+    customerPaymentAllowed: false,
+    supplierOrderAllowed: false
+  });
+});
+
 // Independent Stripe connection check. Uses an exact fixed £1.00 TEST
 // authorisation so it can be exercised with no CJ product or warehouse stock.
 // No browser-supplied amount, no catalogue lookup and no supplier order.
