@@ -27,20 +27,19 @@ async function readSandboxResponse(response) {
   }
 }
 
-function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic = false }) {
+function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic = false, previousEstimateGBP = null }) {
   const stripe = useStripe();
   const elements = useElements();
   const busyRef = useRef(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
+  const [prepared, setPrepared] = useState(null);
 
-  async function handleTest(event) {
+  async function prepareTest(event) {
     event.preventDefault();
-    if (!stripe || !elements || busyRef.current || result) return;
+    if (!stripe || !elements || busyRef.current || result || prepared) return;
 
-    const card = elements.getElement(CardElement);
-    if (!card) return;
     busyRef.current = true;
     setWorking(true);
     setError("");
@@ -80,36 +79,70 @@ function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic
         throw new Error("Unexpected Stripe sandbox response.");
       }
 
-      // Only a Stripe TEST card. Capture is disabled on the server.
-      const confirmation = await stripe.confirmCardPayment(data.clientSecret, {
+      // Do not confirm a payment silently. Show the Stripe-created amount first.
+      // Browser totals are never submitted to the backend as pricing authority.
+      setPrepared({
+        checkoutId,
+        clientSecret: data.clientSecret,
+        intentId: data.intentId,
+        amount: data.estimatedTotalGBP,
+        amountPence: data.amountPence
+      });
+    } catch (err) {
+      setError(err.message || "Stripe sandbox request failed.");
+    } finally {
+      busyRef.current = false;
+      setWorking(false);
+    }
+  }
+
+  async function authoriseTest(event) {
+    event.preventDefault();
+    if (!prepared || !stripe || !elements || busyRef.current || result) return;
+    const card = elements.getElement(CardElement);
+    if (!card) {
+      setError("Enter a Stripe test card.");
+      return;
+    }
+    busyRef.current = true;
+    setWorking(true);
+    setError("");
+    try {
+      const confirmation = await stripe.confirmCardPayment(prepared.clientSecret, {
         payment_method: { card }
       });
-
       if (confirmation.error) {
         throw new Error(confirmation.error.message || "Test authorisation declined.");
       }
+      if (!confirmation.paymentIntent ||
+          confirmation.paymentIntent.id !== prepared.intentId ||
+          confirmation.paymentIntent.amount !== prepared.amountPence ||
+          confirmation.paymentIntent.currency !== "gbp" ||
+          confirmation.paymentIntent.livemode !== false) {
+        throw new Error("Stripe confirmation did not match the server-prepared amount.");
+      }
 
-      const statusResponse = await fetch(API + "/status", {
+      const response = await fetch(API + "/status", {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({intentId: data.intentId, checkoutId})
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          intentId: prepared.intentId,
+          checkoutId: prepared.checkoutId
+        })
       });
-      const verified = await readSandboxResponse(statusResponse);
-
-      if (!statusResponse.ok || verified.success !== true ||
+      const verified = await readSandboxResponse(response);
+      if (!response.ok || verified.success !== true ||
           verified.sandboxOnly !== true || verified.captured !== false ||
           verified.supplierOrderCreated !== false ||
-          verified.paymentAllowed !== false) {
-        throw new Error("Unable to verify the Stripe TEST authorisation.");
-      }
-      if (verified.authorised !== true ||
+          verified.paymentAllowed !== false ||
+          verified.authorised !== true ||
           verified.status !== "cancelled_after_test_authorisation") {
-        throw new Error("The test authorisation has not been verified and cancelled.");
+        throw new Error("The Stripe test authorisation was not verified and cancelled.");
       }
-
-      setResult({ amount: data.estimatedTotalGBP, intentId: data.intentId });
+      setResult({ amount: prepared.amount, intentId: prepared.intentId });
+      setPrepared(null);
     } catch (err) {
-      setError(err.message || "Stripe sandbox request failed.");
+      setError(err.message || "The Stripe test was unsuccessful.");
     } finally {
       busyRef.current = false;
       setWorking(false);
@@ -127,20 +160,47 @@ function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic
       <p>Stripe test card: 4242 4242 4242 4242; use any future expiry and any CVC.</p>
       {result ? (
         <div role="status">
-          <strong>Test authorisation verified for £{result.amount}.</strong>
+          <strong>Test authorisation verified and cancelled for £{result.amount}.</strong>
           <p>No capture or supplier order. Reference: {result.intentId}</p>
         </div>
       ) : (
-        <form onSubmit={handleTest}>
-          <div style={{ border: "1px solid #aaa", padding: 12, marginBottom: 12 }}>
-            <CardElement options={{ hidePostalCode: true }} />
-          </div>
-          <button type="submit" disabled={!stripe || working}>
-            {working ? "Running Stripe TEST..." : diagnostic
-              ? "Run £1.00 connection test (no capture)"
-              : "Authorise test card (no capture)"}
-          </button>
-        </form>
+        <>
+          {!prepared ? (
+            <form onSubmit={prepareTest}>
+              <button type="submit" disabled={!stripe || working}>
+                {working ? "Verifying price with server..." : diagnostic
+                  ? "Prepare £1.00 Stripe connection test"
+                  : "Recalculate basket and prepare Stripe TEST amount"}
+              </button>
+            </form>
+          ) : (
+            <div>
+              <p role="status">
+                <strong>New server-calculated Stripe TEST amount: £{prepared.amount}</strong>
+              </p>
+              {!diagnostic && previousEstimateGBP !== null &&
+                previousEstimateGBP !== prepared.amount && (
+                <p role="alert">
+                  Price changed from the earlier basket estimate of
+                  £{previousEstimateGBP}. Review this TEST amount before authorising.
+                </p>
+              )}
+              <p>
+                This amount is for test-only authorisation, not a payable
+                customer total. No order or capture will be made.
+              </p>
+              <form onSubmit={authoriseTest}>
+                <div style={{ border: "1px solid #aaa", padding: 12, marginBottom: 12 }}>
+                  <CardElement options={{ hidePostalCode: true }} />
+                </div>
+                <button type="submit" disabled={!stripe || working}>
+                  {working ? "Confirming and cancelling TEST..." :
+                    "Authorise reviewed amount with TEST card (no capture)"}
+                </button>
+              </form>
+            </div>
+          )}
+        </>
       )}
       {error && <p role="alert">{error}</p>}
     </section>
