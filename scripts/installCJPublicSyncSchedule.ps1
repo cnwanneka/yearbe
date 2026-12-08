@@ -11,12 +11,15 @@ if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
   exit 0
 }
 $action = New-ScheduledTaskAction -Execute $node -Argument ('"' + $worker + '" --apply --max 3') -WorkingDirectory $root
-$trigger = New-ScheduledTaskTrigger -Daily -At "00:15"
-$trigger.Repetition.Interval = "PT1H"
-$trigger.Repetition.Duration = "P1D"
+# RepetitionInterval and RepetitionDuration are supported with -Once,
+# not with the -Daily parameter set on Windows PowerShell ScheduledTasks.
+# Start five minutes after installation; repeat hourly for ten years.
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
+  -RepetitionInterval (New-TimeSpan -Hours 1) `
+  -RepetitionDuration (New-TimeSpan -Days 3650)
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -StartWhenAvailable -AllowStartIfOnBatteries
 $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel LeastPrivilege
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Yearbe CJ preview-only public catalogue refresh; three products hourly; no payments"
 Write-Host "Installed scheduled task: $taskName"
-Write-Host "Runs hourly while this Windows user is signed in and the computer is awake."
+Write-Host "Starts in about five minutes; repeats hourly while signed in and awake (10-year trigger)."
 Write-Host "No secret values are written to task arguments."
