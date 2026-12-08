@@ -622,14 +622,20 @@ router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res
   } catch (error) {
     console.error("CJ combined freight preview:", error.message);
     const invalid = /Combined freight trial requires/.test(error.message);
-    const stale = /stale pricing|unavailable/.test(error.message);
-    return res.status(invalid ? 400 : 503).json({
+    const stale = /stale pricing|sourcing candidate|variant is unavailable/.test(error.message);
+    const currency = /exchange rates/.test(error.message);
+    const freight = /freight response|freight trial|shipping method|combined estimate/.test(error.message);
+    return res.status(invalid ? 400 : stale ? 409 : 503).json({
       success: false,
       error: invalid
-        ? "Combined basket requires 2-5 different products with the same shipping method and destination."
+        ? "Combined basket requires 2-5 distinct variants using one shipping method."
         : stale
-          ? "One or more products are not ready for a combined quote. Check catalogue freshness or CJ freight availability."
-          : "CJ could not confirm the selected shipping method and combined freight. No final price is available."
+          ? "At least one basket option needs a current product, price or inventory refresh."
+          : currency
+            ? "Basket supplier exchange rates are inconsistent; refresh catalogue costs."
+            : freight
+              ? "CJ did not return an eligible combined delivery quote for these products and shipping method."
+              : "Combined CJ quotation unavailable. See the backend CJ combined freight preview log."
     });
   } finally {
     combinedBusy = false;
