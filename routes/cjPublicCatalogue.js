@@ -589,6 +589,7 @@ const combinedLimiter = rateLimit({
   legacyHeaders: false
 });
 let combinedBusy = false;
+let combinedNextAt = 0;
 router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res) => {
   res.set("Cache-Control", "no-store");
   if ((process.env.NODE_ENV === "production" &&
@@ -603,13 +604,13 @@ router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res
     return res.status(400).json({ success: false, error: "Invalid combined basket request." });
   }
   if (combinedBusy || basketBusy || quoteInProgress ||
-      Date.now() < basketNextAt || Date.now() < nextQuoteAt) {
+      Date.now() < combinedNextAt || Date.now() < nextQuoteAt) {
     res.set("Retry-After", "10");
     return res.status(429).json({ success: false,
       error: "A CJ quotation is already running. Please try shortly." });
   }
   combinedBusy = true;
-  basketNextAt = Date.now() + 10000;
+  combinedNextAt = Date.now() + 10000;
   try {
     const quote = await combinedBasketPreview({
       items: body.items,
@@ -621,11 +622,14 @@ router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res
   } catch (error) {
     console.error("CJ combined freight preview:", error.message);
     const invalid = /Combined freight trial requires/.test(error.message);
+    const stale = /stale pricing|unavailable/.test(error.message);
     return res.status(invalid ? 400 : 503).json({
       success: false,
       error: invalid
         ? "Combined basket requires 2-5 different products with the same shipping method and destination."
-        : "No valid combined CJ freight estimate is available. Individual estimates remain provisional."
+        : stale
+          ? "One or more products are not ready for a combined quote. Check catalogue freshness or CJ freight availability."
+          : "CJ could not confirm the selected shipping method and combined freight. No final price is available."
     });
   } finally {
     combinedBusy = false;
