@@ -117,3 +117,28 @@ test("CJ freight response wrapped in a data array is accepted", async () => {
   assert.equal(result.paymentAllowed, false);
   assert.equal(result.combinedFreightVerified, false);
 });
+
+test("PostgreSQL NUMERIC USD/GBP rates with trailing zeros are accepted", async () => {
+  const { input } = fixture();
+  const now = new Date().toISOString();
+  input.dbPool.query = async () => ({
+    rows: [1, 2].map(id => ({
+      id, cj_variant_id: "VID-" + id, cost_gbp: "10.00",
+      usd_to_gbp_rate: id === 1 ? "0.76938000" : "0.76937000",
+      warehouse_inventory: [{
+        countryCode: "CN", verifiedWarehouse: 2,
+        cjInventory: 0, factoryInventory: 100, totalInventory: 100
+      }],
+      stock_checked_at: now, cost_gbp_updated_at: now,
+      variant_availability_state: "found",
+      variant_availability_checked_at: now,
+      status: "draft", availability_state: "found",
+      availability_checked_at: now, variants_synced_at: now,
+      inventory_synced_at: now
+    }))
+  });
+  const result = await combinedBasketPreview(input);
+  assert.equal(result.paymentAllowed, false);
+  assert.equal(result.combinedFreightVerified, false);
+  assert.match(result.estimatedTotalGBP, /^\d+\.\d{2}$/);
+});
