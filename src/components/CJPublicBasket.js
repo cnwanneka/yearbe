@@ -113,7 +113,8 @@ export default function CJPublicBasket() {
   }
 
   async function checkCombinedFreight() {
-    if (!serverEstimate || items.length < 2 || combinedWorking || working) return;
+    if (!combined || !allHaveSamePostcode || items.length < 2 || combinedWorking || working ||
+        (items[0].destination === "GB" && !postcode.trim())) return;
     const controller = new AbortController();
     requestRef.current = controller;
     setCombinedWorking(true);
@@ -253,16 +254,18 @@ export default function CJPublicBasket() {
               <p>Checked: {new Date(serverEstimate.checkedAt).toLocaleString("en-GB")}</p>
             </section>
           )}
-          {serverEstimate && items.length >= 2 && (
+          {combined && items.length >= 2 && (
             <section aria-label="Combined CJ freight trial">
               <h3>Combined CJ delivery trial</h3>
               <p>
-                Optional comparison using one CJ freight request for the whole
-                basket. Items must share a shipping method. This does not
-                establish a single parcel, DDP coverage or a final price.
+                This uses one CJ freight request for the whole basket,
+                independently of the per-item refresh. Items must share a
+                shipping method. This does not establish a single parcel,
+                DDP coverage or a final price.
               </p>
               <button type="button"
-                disabled={combinedWorking || working}
+                disabled={combinedWorking || working || !allHaveSamePostcode ||
+                  (items[0].destination === "GB" && !postcode.trim())}
                 onClick={checkCombinedFreight}>
                 {combinedWorking ? "Checking combined delivery..." :
                   "Estimate combined CJ delivery"}
