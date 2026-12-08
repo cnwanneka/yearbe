@@ -18,7 +18,7 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
   -RepetitionInterval (New-TimeSpan -Hours 1) `
   -RepetitionDuration (New-TimeSpan -Days 3650)
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -StartWhenAvailable -AllowStartIfOnBatteries
-$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel LeastPrivilege
+$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Yearbe CJ preview-only public catalogue refresh; three products hourly; no payments"
 Write-Host "Installed scheduled task: $taskName"
 Write-Host "Starts in about five minutes; repeats hourly while signed in and awake (10-year trigger)."
