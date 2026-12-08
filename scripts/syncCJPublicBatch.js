@@ -11,6 +11,34 @@ const fs = require("node:fs");
 const os = require("node:os");
 
 const LOCK = 81004;
+const STATE_FILE = path.join(os.homedir(), ".yearbe-cj-public-batch-failures.json");
+const SCAN_LIMIT = 1000;
+function loadFailures() {
+  try {
+    const data = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid failure state");
+    return data;
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw new Error("Cannot read batch failure state safely: " + error.message);
+  }
+}
+function saveFailures(state) {
+  const temp = STATE_FILE + "." + process.pid + ".tmp";
+  try {
+    fs.writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temp, STATE_FILE);
+  } finally {
+    try { fs.unlinkSync(temp); } catch (_) {}
+  }
+}
+function nextCooldown(failures) {
+  return Math.min(24, Math.pow(2, Math.min(5, failures - 1))) * 3600000;
+}
+function allowedProduct(row, state, now) {
+  const entry = state[String(row.id)];
+  return !entry || !Number.isFinite(Number(entry.retryAfter)) || Number(entry.retryAfter) <= now;
+}
 const CHILD_TIMEOUT_MS = 180000;
 
 function optionsFrom(args) {
@@ -140,7 +168,14 @@ async function main(args = process.argv.slice(2)) {
     );
     if (!claimed.rows[0].locked) throw new Error("Another CJ batch is running");
     locked = true;
-    const due = await client.query(DUE_SQL, [max]);
+    const state = loadFailures();
+    // Scan beyond the first page so failed products cannot starve the queue.
+    const candidates = await client.query(DUE_SQL, [SCAN_LIMIT]);
+    const now = Date.now();
+    const selected = candidates.rows.filter(row => allowedProduct(row, state, now)).slice(0, max);
+    const skipped = candidates.rows.length - candidates.rows.filter(row => allowedProduct(row, state, now)).length;
+    const due = { rows: selected };
+    console.log("Products cooling down:", skipped);
     console.log("Public CJ batch:", apply ? "APPLY" : "PLAN ONLY",
       "| selected:", due.rows.length, "| max:", max);
     audit({ action: "start", apply, max, selected: due.rows.length });
@@ -148,8 +183,19 @@ async function main(args = process.argv.slice(2)) {
       console.log("Product", row.id, row.name);
       if (!apply) continue;
       const ok = await refreshOne(row.id);
-      if (!ok) failures++;
-      console.log(ok ? "REFRESHED" : "FAILED (not retried in this run)", row.id);
+      if (!ok) {
+        failures++;
+        const previous = state[String(row.id)];
+        const count = Math.min(100, (Number(previous?.failures) || 0) + 1);
+        state[String(row.id)] = {
+          failures: count,
+          retryAfter: Date.now() + nextCooldown(count)
+        };
+      } else {
+        delete state[String(row.id)];
+      }
+      saveFailures(state);
+      console.log(ok ? "REFRESHED" : "FAILED (cooldown applied)", row.id);
       audit({ action: "product", productId: row.id, success: ok });
       if (index < due.rows.length - 1) {
         await new Promise(resolve => setTimeout(resolve, 3000));
@@ -174,4 +220,4 @@ if (require.main === module) {
     process.exitCode = 1;
   });
 }
-module.exports = { optionsFrom, DUE_SQL };
+module.exports = { optionsFrom, DUE_SQL, nextCooldown, allowedProduct };
