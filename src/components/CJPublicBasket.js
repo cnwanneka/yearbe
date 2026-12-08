@@ -147,7 +147,7 @@ export default function CJPublicBasket() {
           data.stripePaymentIntentCreated !== false ||
           data.supplierOrderCreated !== false ||
           data.currency !== "GBP" ||
-          !/^(0|[1-9]\\d*)\\.\\d{2}$/.test(data.estimatedTotalGBP)) {
+          !/^(0|[1-9]\d*)\.\d{2}$/.test(data.estimatedTotalGBP)) {
         throw new Error("Invalid combined CJ freight response.");
       }
       if (!controller.signal.aborted) setCombinedTrial(data);
