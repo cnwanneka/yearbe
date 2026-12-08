@@ -23,7 +23,7 @@ function validAmount(value) {
 // than imposing the six-decimal-place restriction used for supplier fees.
 function validExchangeRate(value) {
   if (typeof value !== "string" && typeof value !== "number") return false;
-  if (!/^(?:0|[1-9]\\d*)(?:\\.\\d+)?$/.test(String(value))) return false;
+  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(String(value))) return false;
   const rate = Number(value);
   return Number.isFinite(rate) && rate > 0 && rate < 2;
 }
