@@ -84,8 +84,9 @@ function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic
           verified.paymentAllowed !== false) {
         throw new Error("Unable to verify the Stripe TEST authorisation.");
       }
-      if (verified.authorised !== true) {
-        throw new Error("The test authorisation has not completed.");
+      if (verified.authorised !== true ||
+          verified.status !== "cancelled_after_test_authorisation") {
+        throw new Error("The test authorisation has not been verified and cancelled.");
       }
 
       setResult({ amount: data.estimatedTotalGBP, intentId: data.intentId });
