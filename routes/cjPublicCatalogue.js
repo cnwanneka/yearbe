@@ -622,7 +622,7 @@ router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res
   } catch (error) {
     console.error("CJ combined freight preview:", error.message);
     const invalid = /Combined freight trial requires/.test(error.message);
-    const stale = /stale pricing|sourcing candidate|variant is unavailable/.test(error.message);
+    const stale = /failed combined quote safety checks|variant is unavailable/.test(error.message);
     const currency = /exchange rates/.test(error.message);
     const freight = /freight response|freight trial|shipping method|combined estimate/.test(error.message);
     return res.status(invalid ? 400 : stale ? 409 : 503).json({
