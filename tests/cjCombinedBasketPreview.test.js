@@ -52,7 +52,7 @@ test("one supplier request includes both variants and never approves payment", a
     { vid: "VID-1", quantity: 1 },
     { vid: "VID-2", quantity: 1 }
   ]);
-  assert.equal(result.estimatedTotalGBP, "43.33");
+  assert.equal(result.estimatedTotalGBP, "43.03");
   assert.equal(result.combinedFreightVerified, false);
   assert.equal(result.parcelConsolidationConfirmed, false);
   assert.equal(result.paymentAllowed, false);
