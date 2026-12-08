@@ -71,18 +71,28 @@ async function combinedBasketPreview({
   const products = [];
   for (const item of items) {
     const r = records.get(item.variantId);
-    if (!r || r.status !== "draft" || r.availability_state !== "found" ||
-        r.variant_availability_state !== "found" || !r.cj_variant_id ||
-        !fresh(r.availability_checked_at, AGE_24H) ||
-        !fresh(r.variants_synced_at, AGE_24H) ||
-        !fresh(r.inventory_synced_at, AGE_24H) ||
-        !fresh(r.variant_availability_checked_at, AGE_24H) ||
-        !fresh(r.stock_checked_at, AGE_24H) ||
-        !fresh(r.cost_gbp_updated_at, AGE_72H) ||
-        !validAmount(r.cost_gbp) || Number(r.cost_gbp) <= 0 ||
-        !validAmount(r.usd_to_gbp_rate) || Number(r.usd_to_gbp_rate) <= 0 ||
-        !availableFromChina(r.warehouse_inventory, item.quantity)) {
-      throw new Error("A CJ variant has stale pricing or no qualifying sourcing candidate");
+    // Report the exact failed safety gate in backend logs; no personal data,
+    // credentials or supplier pricing are exposed in these errors.
+    const checks = [
+      ["record missing", Boolean(r)],
+      ["product not draft", r?.status === "draft"],
+      ["product unavailable", r?.availability_state === "found"],
+      ["variant unavailable", r?.variant_availability_state === "found"],
+      ["supplier variant identity missing", Boolean(r?.cj_variant_id)],
+      ["product availability stale", fresh(r?.availability_checked_at, AGE_24H)],
+      ["variant sync stale", fresh(r?.variants_synced_at, AGE_24H)],
+      ["product inventory sync stale", fresh(r?.inventory_synced_at, AGE_24H)],
+      ["variant availability stale", fresh(r?.variant_availability_checked_at, AGE_24H)],
+      ["variant stock stale", fresh(r?.stock_checked_at, AGE_24H)],
+      ["GBP cost stale", fresh(r?.cost_gbp_updated_at, AGE_72H)],
+      ["GBP supplier cost invalid", validAmount(r?.cost_gbp) && Number(r?.cost_gbp) > 0],
+      ["USD/GBP exchange rate invalid", validAmount(r?.usd_to_gbp_rate) && Number(r?.usd_to_gbp_rate) > 0],
+      ["no eligible China sourcing stock", availableFromChina(r?.warehouse_inventory, item.quantity)]
+    ];
+    const failed = checks.filter(([, passed]) => !passed).map(([reason]) => reason);
+    if (failed.length) {
+      throw new Error("CJ variant " + item.variantId +
+        " failed combined quote safety checks: " + failed.join("; "));
     }
     const rate = Number(r.usd_to_gbp_rate);
     if (currencyRate !== null &&
