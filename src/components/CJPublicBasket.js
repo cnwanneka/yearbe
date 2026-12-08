@@ -20,6 +20,8 @@ export default function CJPublicBasket() {
   const [serverEstimate, setServerEstimate] = useState(null);
   const [combinedTrial, setCombinedTrial] = useState(null);
   const [combinedWorking, setCombinedWorking] = useState(false);
+  const [orderReadiness, setOrderReadiness] = useState(null);
+  const [readinessWorking, setReadinessWorking] = useState(false);
   const requestRef = useRef(null);
 
   useEffect(() => () => {
@@ -31,6 +33,7 @@ export default function CJPublicBasket() {
       if (requestRef.current) requestRef.current.abort();
       setServerEstimate(null);
       setCombinedTrial(null);
+      setOrderReadiness(null);
       setError("");
       setItems(readPublicCJBasket());
     };
@@ -60,6 +63,7 @@ export default function CJPublicBasket() {
     setError("");
     setServerEstimate(null);
     setCombinedTrial(null);
+    setOrderReadiness(null);
     const timeout = setTimeout(() => controller.abort(), 60000);
     try {
       const response = await fetch(`${BASE}/api/public/cj/basket/estimate`, {
@@ -167,10 +171,66 @@ export default function CJPublicBasket() {
     }
   }
 
+  async function inspectOrdering() {
+    if (!combined || !allHaveSamePostcode || items.length === 0 ||
+        readinessWorking || working || combinedWorking ||
+        items[0].destination !== "GB" || !postcode.trim()) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setReadinessWorking(true);
+    setOrderReadiness(null);
+    setError("");
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(BASE + "/api/public/cj/basket/order-readiness", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          items: items.map(item => ({
+            variantId: item.variantId,
+            quantity: item.quantity
+          })),
+          destination: items[0].destination,
+          postcode: postcode.trim()
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.success !== true) {
+        throw new Error(data.error || "Order readiness unavailable.");
+      }
+      if (data.previewOnly !== true ||
+          data.orderPlacementEnabled !== false ||
+          data.paymentAllowed !== false ||
+          data.supplierOrderCreated !== false ||
+          data.finalCustomerPayablePence !== null ||
+          !Array.isArray(data.lines) ||
+          data.lines.length !== items.length ||
+          !Array.isArray(data.releaseBlockers) ||
+          data.releaseBlockers.length === 0) {
+        throw new Error("Invalid order readiness response.");
+      }
+      if (!controller.signal.aborted) setOrderReadiness(data);
+    } catch (error) {
+      if (requestRef.current === controller) {
+        setError(controller.signal.aborted
+          ? "Order readiness check timed out."
+          : error.message);
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setReadinessWorking(false);
+      }
+    }
+  }
+
   function remove(id) {
     if (requestRef.current) requestRef.current.abort();
     setServerEstimate(null);
     setCombinedTrial(null);
+    setOrderReadiness(null);
     setError("");
     removePublicCJBasketItem(id);
     setItems(readPublicCJBasket());
@@ -228,6 +288,7 @@ export default function CJPublicBasket() {
                 setPostcode(event.target.value.toUpperCase());
                 setServerEstimate(null);
                 setCombinedTrial(null);
+                setOrderReadiness(null);
                 setError("");
               }}
               style={{ padding: 10, maxWidth: "100%" }}
@@ -291,6 +352,36 @@ export default function CJPublicBasket() {
             must apply to the actual shipping route. Yearbe retail VAT
             and final delivered pricing are not confirmed here.
           </p>
+          {process.env.NODE_ENV === "development" && combined &&
+            items[0].destination === "GB" && (
+            <section aria-label="Ordering readiness" style={{ marginTop: 22 }}>
+              <h3>Product ordering readiness</h3>
+              <p>See what must be resolved before Yearbe can accept paid orders.</p>
+              <button type="button"
+                onClick={inspectOrdering}
+                disabled={readinessWorking || working || combinedWorking ||
+                  !allHaveSamePostcode || !postcode.trim()}>
+                {readinessWorking ? "Checking readiness..." :
+                  "Check ordering readiness"}
+              </button>
+              {orderReadiness && (
+                <div role="status">
+                  <p><strong>Live ordering: not enabled</strong></p>
+                  {orderReadiness.lines.map(line => (
+                    <p key={line.variantId}>
+                      Variant {line.variantId}: {line.blockers.length
+                        ? line.blockers.join("; ").replaceAll("_", " ")
+                        : "Stock and cost checks passed; further approvals needed"}
+                    </p>
+                  ))}
+                  <p>Remaining launch requirements:
+                    {" " + orderReadiness.releaseBlockers
+                      .join("; ").replaceAll("_", " ")}
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
           {process.env.NODE_ENV === "development" && serverEstimate && (
             <CJStripeSandboxCheckout
               key={serverEstimate.checkedAt}
