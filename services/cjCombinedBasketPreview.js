@@ -101,11 +101,21 @@ async function combinedBasketPreview({
     ...(postcode.trim() ? { zip: postcode.trim() } : {}),
     products
   });
-  if (!Array.isArray(options)) {
-    throw new Error("CJ combined freight trial is unavailable");
+  // Mirror the already-established single-product freight parser:
+  // CJ clients may return the options as an array or a { data: [] } wrapper.
+  const freightOptions = Array.isArray(options)
+    ? options
+    : (options && typeof options === "object" &&
+       options.result !== false && options.success !== false &&
+       (options.code == null || Number(options.code) === 200) &&
+       Array.isArray(options.data))
+      ? options.data
+      : null;
+  if (!freightOptions) {
+    throw new Error("CJ combined freight response format is invalid");
   }
   const shippingMethod = items[0].shippingMethod.trim();
-  const match = options.find(o => o && o.logisticName === shippingMethod);
+  const match = freightOptions.find(o => o && o.logisticName === shippingMethod);
   if (!match) throw new Error("Selected shipping method unavailable for the complete basket");
   // Do not treat a missing/blank fee as zero.
   const shippingRaw = match.totalPostageFee ?? match.logisticPrice;
