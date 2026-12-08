@@ -85,10 +85,13 @@ async function combinedBasketPreview({
       throw new Error("A CJ variant has stale pricing or no qualifying sourcing candidate");
     }
     const rate = Number(r.usd_to_gbp_rate);
-    if (currencyRate !== null && Math.abs(currencyRate - rate) > 0.000001) {
-      throw new Error("Basket variants have inconsistent GBP exchange rates");
+    if (currencyRate !== null &&
+        Math.abs(currencyRate - rate) / Math.max(currencyRate, rate) > 0.01) {
+      throw new Error("Basket variants have materially inconsistent GBP exchange rates");
     }
-    currencyRate = rate;
+    // Use the more conservative of the recent stored rates for shared freight.
+    // Product supplier costs are already converted and checked individually.
+    currencyRate = currencyRate === null ? rate : Math.max(currencyRate, rate);
     supplierPence += Math.round(Number(r.cost_gbp) * 100) * item.quantity;
     products.push({ vid: String(r.cj_variant_id), quantity: item.quantity });
   }
