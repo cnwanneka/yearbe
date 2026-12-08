@@ -642,4 +642,50 @@ router.post("/basket/combined-freight-preview", combinedLimiter, async (req, res
   }
 });
 
+
+// Read-only order launch inspection. Never creates a customer order or payment.
+// In particular, supplier stock and freight alone never unlock checkout.
+const { inspectOrderReadiness } = require("../services/cjOrderReadiness");
+const orderReadinessLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 15,
+  standardHeaders: "draft-7",
+  legacyHeaders: false
+});
+router.post("/basket/order-readiness", orderReadinessLimiter, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (process.env.NODE_ENV === "production" ||
+      process.env.YEARBE_CATALOGUE_PREVIEW !== "1") {
+    return res.status(503).json({
+      success: false, orderPlacementEnabled: false,
+      error: "Order readiness reports are only available in local preview."
+    });
+  }
+  const body = req.body;
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).some(key =>
+        !["items", "destination", "postcode"].includes(key))) {
+    return res.status(400).json({ success: false,
+      error: "Invalid order readiness request." });
+  }
+  try {
+    const report = await inspectOrderReadiness({
+      items: body.items,
+      destination: body.destination,
+      postcode: body.postcode,
+      dbPool: cataloguePool
+    });
+    return res.json(report);
+  } catch (error) {
+    const invalid = /Order readiness currently supports/.test(error.message);
+    console.error("CJ order readiness:", error.message);
+    return res.status(invalid ? 400 : 503).json({
+      success: false, orderPlacementEnabled: false,
+      error: invalid
+        ? "Readiness checks currently support a Great Britain postcode and 1-5 products."
+        : "Order readiness cannot be checked at present."
+    });
+  }
+});
+
 module.exports = router;
