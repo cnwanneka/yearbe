@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { optionsFrom, DUE_SQL } = require("../scripts/syncCJPublicBatch");
+const { optionsFrom, DUE_SQL, nextCooldown, allowedProduct } = require("../scripts/syncCJPublicBatch");
 
 test("planning is the default; no apply flag is inferred", () => {
   assert.deepEqual(optionsFrom([]), { apply: false, max: 3 });
@@ -24,4 +24,15 @@ test("selection is read-only and targets stale draft products", () => {
   assert.match(DUE_SQL, /60 hours/);
   assert.match(DUE_SQL, /LIMIT \$1/);
   assert.doesNotMatch(DUE_SQL, /\b(?:UPDATE|DELETE|INSERT|TRUNCATE)\b/);
+});
+
+test("failed product receives increasing cooldown instead of monopolising batch", () => {
+  assert.equal(nextCooldown(1), 3600000);
+  assert.equal(nextCooldown(2), 7200000);
+  assert.equal(nextCooldown(3), 14400000);
+  assert.equal(nextCooldown(100), 86400000);
+  const now = Date.now();
+  assert.equal(allowedProduct({id: 2}, {"2": { retryAfter: now + 5000 }}, now), false);
+  assert.equal(allowedProduct({id: 3}, {}, now), true);
+  assert.equal(allowedProduct({id: 2}, {"2": { retryAfter: now - 1 }}, now), true);
 });
