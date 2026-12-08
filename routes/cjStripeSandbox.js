@@ -4,7 +4,32 @@
 const express = require("express");
 const crypto = require("node:crypto");
 const rateLimit = require("express-rate-limit");
-const pool = require("../database/db");
+const { Pool } = require("pg");
+
+// Match the PUBLIC CJ basket's yearbe_live, SELECT-only catalogue connection.
+// The independent £1 Stripe connection test does not need this database.
+const publicHost = process.env.CJ_PUBLIC_DB_HOST || "localhost";
+const publicPort = Number(process.env.CJ_PUBLIC_DB_PORT || 5432);
+const publicReady =
+  ["localhost", "127.0.0.1", "::1"].includes(publicHost) &&
+  Number.isInteger(publicPort) && publicPort > 0 && publicPort <= 65535 &&
+  process.env.CJ_PUBLIC_DB_NAME === "yearbe_live" &&
+  process.env.CJ_PUBLIC_DB_USER === "yearbe_cj_reader" &&
+  Boolean(process.env.CJ_PUBLIC_DB_PASSWORD);
+const publicPool = publicReady
+  ? new Pool({
+      host: publicHost,
+      port: publicPort,
+      database: "yearbe_live",
+      user: "yearbe_cj_reader",
+      password: process.env.CJ_PUBLIC_DB_PASSWORD,
+      ssl: false,
+      max: 2,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+      options: "-c default_transaction_read_only=on"
+    })
+  : null;
 const { getProductQuote } = require("../services/cjPricing");
 const router = express.Router();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -59,6 +84,12 @@ let running = false;
 let nextAt = 0;
 
 router.post("/prepare", async (req, res) => {
+  if (!publicPool) {
+    return res.status(503).json({
+      success: false,
+      error: "Public CJ catalogue reader is not configured. Basket Stripe tests require the yearbe_live read-only catalogue."
+    });
+  }
   if (!valid(req.body)) return res.status(400).json({
     success: false, error: "Invalid CJ sandbox basket."
   });
@@ -70,7 +101,7 @@ router.post("/prepare", async (req, res) => {
   nextAt = Date.now() + 10000;
   try {
     const { checkoutId, items, destination, postcode } = req.body;
-    const records = await pool.query(
+    const records = await publicPool.query(
       "SELECT v.id, v.sku FROM cj_variants v JOIN cj_products p ON p.id=v.product_id " +
       "WHERE v.id=ANY($1::integer[]) AND p.status='draft' " +
       "AND p.availability_state='found' " +
@@ -101,7 +132,7 @@ router.post("/prepare", async (req, res) => {
         postcode: postcode.trim().toUpperCase(),
         preferredMethod: item.shippingMethod.trim(),
         origin: "CN",
-        dbPool: pool
+        dbPool: publicPool
       });
       if (!q || q.previewOnly !== true || q.readOnly !== true ||
         q.paymentAllowed !== false || q.readyForPayment !== false ||
