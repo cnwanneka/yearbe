@@ -18,6 +18,15 @@ function validAmount(value) {
     MONEY.test(String(value)) && Number.isFinite(Number(value)) &&
     Number(value) >= 0 && Number(value) < 1000000;
 }
+// PostgreSQL NUMERIC may preserve trailing decimal zeros (e.g. 0.76938000).
+// Currency rates are not monetary amounts: validate the numeric range rather
+// than imposing the six-decimal-place restriction used for supplier fees.
+function validExchangeRate(value) {
+  if (typeof value !== "string" && typeof value !== "number") return false;
+  if (!/^(?:0|[1-9]\\d*)(?:\\.\\d+)?$/.test(String(value))) return false;
+  const rate = Number(value);
+  return Number.isFinite(rate) && rate > 0 && rate < 2;
+}
 function availableFromChina(raw, qty) {
   if (!Array.isArray(raw)) return false;
   return raw.some(entry =>
@@ -86,7 +95,7 @@ async function combinedBasketPreview({
       ["variant stock stale", fresh(r?.stock_checked_at, AGE_24H)],
       ["GBP cost stale", fresh(r?.cost_gbp_updated_at, AGE_72H)],
       ["GBP supplier cost invalid", validAmount(r?.cost_gbp) && Number(r?.cost_gbp) > 0],
-      ["USD/GBP exchange rate invalid", validAmount(r?.usd_to_gbp_rate) && Number(r?.usd_to_gbp_rate) > 0],
+      ["USD/GBP exchange rate invalid", validExchangeRate(r?.usd_to_gbp_rate)],
       ["no eligible China sourcing stock", availableFromChina(r?.warehouse_inventory, item.quantity)]
     ];
     const failed = checks.filter(([, passed]) => !passed).map(([reason]) => reason);
