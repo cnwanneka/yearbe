@@ -206,6 +206,7 @@ export default function CJPublicBasket() {
               items={items}
               destination={items[0].destination}
               postcode={postcode}
+              previousEstimateGBP={serverEstimate.estimatedTotalGBP}
             />
           )}
           <button type="button" disabled>
