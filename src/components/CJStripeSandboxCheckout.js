@@ -9,6 +9,24 @@ const PK = process.env.REACT_APP_STRIPE_KEY || "";
 const stripePromise = PK.startsWith("pk_test_") ? loadStripe(PK) : null;
 const API = "http://localhost:3001/api/cj/stripe-sandbox";
 
+async function readSandboxResponse(response) {
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    throw new Error(
+      "The local Stripe sandbox API returned a web page instead of JSON (HTTP " +
+      response.status + "). Restart the Yearbe Node backend on port 3001 " +
+      "and check http://localhost:3001/api/cj/stripe-sandbox/health."
+    );
+  }
+  try {
+    return await response.json();
+  } catch {
+    throw new Error(
+      "The Stripe sandbox API returned invalid JSON. Check the Node server terminal."
+    );
+  }
+}
+
 function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic = false }) {
   const stripe = useStripe();
   const elements = useElements();
@@ -43,7 +61,7 @@ function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic
           }))
         })
       });
-      const data = await response.json();
+      const data = await readSandboxResponse(response);
       if (!response.ok || data.success !== true) {
         throw new Error(data.error || "Sandbox preparation unavailable.");
       }
@@ -76,7 +94,7 @@ function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({intentId: data.intentId, checkoutId})
       });
-      const verified = await statusResponse.json();
+      const verified = await readSandboxResponse(statusResponse);
 
       if (!statusResponse.ok || verified.success !== true ||
           verified.sandboxOnly !== true || verified.captured !== false ||
