@@ -404,7 +404,7 @@ router.post("/quote", quoteLimiter, async (req, res) => {
         requiresProcurement: quote.requiresProcurement === true,
         origin: "CN",
         checkedAt: new Date().toISOString(),
-        message: "Estimated item and CJ freight total; retail taxes, duties, final dispatch and delivery charges are not verified. Checkout is unavailable."
+        message: "Provisional product and freight estimate. CJ says CJPacket Ordinary is generally DDP to Great Britain, but route coverage and Yearbe retail VAT remain unconfirmed. Payment is unavailable."
       };
 
       if (quoteCache.size >= 100) {
@@ -427,5 +427,155 @@ router.post("/quote", quoteLimiter, async (req, res) => {
     });
   }
 });
+
+
+ // Requote every line from the trusted database. These separate freight
+ // estimates are NOT a combined CJ consignment quotation or a payable total.
+ const basketLimiter = rateLimit({
+   windowMs: 15 * 60 * 1000,
+   limit: 6,
+   standardHeaders: "draft-7",
+   legacyHeaders: false
+ });
+ let basketBusy = false;
+ let basketNextAt = 0;
+
+ router.post("/basket/estimate", basketLimiter, async (req, res) => {
+   res.set("Cache-Control", "no-store");
+   if (
+     (process.env.NODE_ENV === "production" &&
+       process.env.YEARBE_CJ_PUBLIC_QUOTES !== "1") ||
+     !process.env.CJ_API_KEY
+   ) {
+     return res.status(503).json({
+       success: false, error: "Basket estimates are not available yet."
+     });
+   }
+
+   const { items, destination, postcode = "" } = req.body || {};
+   if (
+     !Array.isArray(items) || items.length < 1 || items.length > 5 ||
+     typeof destination !== "string" || !/^[A-Z]{2}$/.test(destination) ||
+     typeof postcode !== "string" || postcode.length > 20 ||
+     (destination === "GB" && !postcode.trim()) ||
+     (postcode.trim() && !/^[A-Za-z0-9][A-Za-z0-9 -]*$/.test(postcode.trim())) ||
+     items.some(item =>
+       !item || typeof item !== "object" || Array.isArray(item) ||
+       Object.keys(item).some(k => !["variantId", "quantity", "shippingMethod"].includes(k)) ||
+       !Number.isSafeInteger(item.variantId) || item.variantId < 1 ||
+       item.variantId > 2147483647 ||
+       !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 20 ||
+       typeof item.shippingMethod !== "string" ||
+       !item.shippingMethod.trim() || item.shippingMethod.length > 100
+     ) ||
+     new Set(items.map(item => item.variantId)).size !== items.length
+   ) {
+     return res.status(400).json({
+       success: false, error: "Invalid basket, destination or delivery postcode."
+     });
+   }
+   if (basketBusy || quoteInProgress || Date.now() < basketNextAt) {
+     res.set("Retry-After", "10");
+     return res.status(429).json({
+       success: false, error: "A quote is already running. Please try again shortly."
+     });
+   }
+
+   basketBusy = true;
+   basketNextAt = Date.now() + 10000;
+   try {
+     const ids = items.map(item => item.variantId);
+     const records = await cataloguePool.query(`
+       SELECT v.id, v.sku
+       FROM cj_variants v
+       JOIN cj_products p ON p.id = v.product_id
+       WHERE v.id = ANY($1::integer[])
+         AND ${eligibleProduct}
+         AND ${eligibleVariant}
+         AND p.availability_checked_at >= NOW() - INTERVAL '24 hours'
+         AND p.variants_synced_at >= NOW() - INTERVAL '24 hours'
+         AND p.inventory_synced_at >= NOW() - INTERVAL '24 hours'
+         AND v.variant_availability_checked_at >= NOW() - INTERVAL '24 hours'
+         AND v.stock_checked_at >= NOW() - INTERVAL '24 hours'
+         AND LENGTH(TRIM(v.sku)) > 0
+     `, [ids]);
+     const byId = new Map(records.rows.map(record => [record.id, record.sku]));
+     if (byId.size !== items.length) {
+       return res.status(409).json({
+         success: false,
+         error: "Some items need an inventory refresh before a new estimate."
+       });
+     }
+
+     const lines = [];
+     let totalPence = 0;
+     for (const item of items) {
+       const quote = await getProductQuote({
+         sku: byId.get(item.variantId),
+         variantId: item.variantId,
+         quantity: item.quantity,
+         destination,
+         postcode: postcode.trim().toUpperCase(),
+         origin: "CN",
+         preferredMethod: item.shippingMethod.trim(),
+         dbPool: cataloguePool
+       });
+       if (
+         quote.previewOnly !== true || quote.readOnly !== true ||
+         quote.paymentAllowed !== false || quote.readyForPayment !== false ||
+         quote.finalCustomerPayablePence !== null ||
+         quote.quoteStatus !== "provisional" ||
+         quote.quantity !== item.quantity || quote.destination !== destination ||
+         quote.shippingMethod !== item.shippingMethod.trim() ||
+         typeof quote.sellingPriceGBP !== "string" ||
+         !/^(0|[1-9]\d*)\.\d{2}$/.test(quote.sellingPriceGBP)
+       ) {
+         throw new Error("A supplier estimate could not be verified.");
+       }
+       const pence = Number(quote.sellingPriceGBP.replace(".", ""));
+       if (!Number.isSafeInteger(pence) || pence < 1) {
+         throw new Error("Invalid estimated basket amount.");
+       }
+       totalPence += pence;
+       if (!Number.isSafeInteger(totalPence) || totalPence > 100000000) {
+         throw new Error("Basket estimate is too large.");
+       }
+       lines.push({
+         variantId: item.variantId,
+         quantity: item.quantity,
+         shippingMethod: quote.shippingMethod,
+         estimatedTotalGBP: quote.sellingPriceGBP,
+         requiresProcurement: quote.requiresProcurement === true
+       });
+     }
+
+     return res.json({
+       success: true,
+       previewOnly: true,
+       paymentAllowed: false,
+       readyForPayment: false,
+       finalCustomerPayablePence: null,
+       stripePaymentIntentCreated: false,
+       supplierOrderCreated: false,
+       currency: "GBP",
+       destination,
+       postcode: postcode.trim().toUpperCase(),
+       lines,
+       estimatedTotalGBP: (totalPence / 100).toFixed(2),
+       combinedFreightVerified: false,
+       finalRetailTaxVerified: false,
+       checkedAt: new Date().toISOString(),
+       message: "Sum of independently re-quoted product and freight estimates. Combined-parcel freight, retail VAT and final payable total are not verified."
+     });
+   } catch (error) {
+     console.error("Public basket estimate failed:", error.message);
+     return res.status(503).json({
+       success: false,
+       error: "Basket estimate unavailable. Refresh inventory or try again later."
+     });
+   } finally {
+     basketBusy = false;
+   }
+ });
 
 module.exports = router;

@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import "./CJProductDetail.css";
 import CJCheckoutReview from "./CJCheckoutReview";
+import { addPublicCJBasketItem } from "./cjPublicBasketStore";
 
 const BASE = (
   process.env.REACT_APP_PUBLIC_API_BASE_URL ||
@@ -36,6 +37,7 @@ export default function CJPublicProductDetail() {
   const [quote, setQuote] = useState(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState("");
+  const [basketMessage, setBasketMessage] = useState("");
   const quoteController = useRef(null);
 
   useEffect(() => {
@@ -86,6 +88,7 @@ export default function CJPublicProductDetail() {
     setQuoteLoading(false);
     setQuote(null);
     setQuoteError("");
+    setBasketMessage("");
   }, [id, selectedId, quantity, countrySelection, otherCountry, postcode]);
 
   useEffect(() => () => {
@@ -167,6 +170,28 @@ export default function CJPublicProductDetail() {
         quoteController.current = null;
         setQuoteLoading(false);
       }
+    }
+  }
+
+  function addToPreviewBasket() {
+    if (!quote || !selectedVariant || !product) return;
+    try {
+      addPublicCJBasketItem({
+        productId: Number(product.id),
+        variantId: Number(selectedVariant.id),
+        title: product.name,
+        variantKey: selectedVariant.variant_key || "",
+        imageUrl: image || "",
+        quantity,
+        destination,
+        postcode: postcode.trim(),
+        estimatedTotalGBP: quote.estimatedTotalGBP,
+        shippingMethod: quote.shippingMethod,
+        checkedAt: quote.checkedAt
+      });
+      setBasketMessage("Added to your preview basket. No order or payment has been made.");
+    } catch (error) {
+      setBasketMessage(error.message);
     }
   }
 
@@ -308,13 +333,29 @@ export default function CJPublicProductDetail() {
                 <p>Factory procurement and processing can add extra time.</p>
               )}
               <p className="cj-quote-note">
-                This estimate excludes unverified applicable retail VAT,
-                duties, customs or other delivery charges. Dispatch origin,
-                shipping availability and final payable amount are not confirmed.
+                CJ support advises CJPacket Ordinary is generally DDP for
+                Great Britain, meaning import VAT, duty and handling
+                are typically covered within shipping when that route applies.
+                Other routes may differ. Yearbe retail VAT and the final payable
+                amount still require confirmation.
               </p>
               <p className="cj-quote-note">
                 Checked: {new Date(quote.checkedAt).toLocaleString("en-GB")}
               </p>
+            </div>
+          )}
+
+          {quote && (
+            <div>
+              <button
+                type="button"
+                className="cj-detail-buy"
+                onClick={addToPreviewBasket}
+              >
+                Add to preview basket
+              </button>
+              {basketMessage && <p role="status">{basketMessage}</p>}
+              <p><Link to="/shop/basket">View CJ preview basket</Link></p>
             </div>
           )}
 
