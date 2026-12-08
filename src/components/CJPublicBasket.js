@@ -18,6 +18,8 @@ export default function CJPublicBasket() {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [serverEstimate, setServerEstimate] = useState(null);
+  const [combinedTrial, setCombinedTrial] = useState(null);
+  const [combinedWorking, setCombinedWorking] = useState(false);
   const requestRef = useRef(null);
 
   useEffect(() => () => {
@@ -28,6 +30,7 @@ export default function CJPublicBasket() {
     const sync = () => {
       if (requestRef.current) requestRef.current.abort();
       setServerEstimate(null);
+      setCombinedTrial(null);
       setError("");
       setItems(readPublicCJBasket());
     };
@@ -56,6 +59,7 @@ export default function CJPublicBasket() {
     setWorking(true);
     setError("");
     setServerEstimate(null);
+    setCombinedTrial(null);
     const timeout = setTimeout(() => controller.abort(), 60000);
     try {
       const response = await fetch(`${BASE}/api/public/cj/basket/estimate`, {
@@ -108,9 +112,64 @@ export default function CJPublicBasket() {
     }
   }
 
+  async function checkCombinedFreight() {
+    if (!serverEstimate || items.length < 2 || combinedWorking || working) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setCombinedWorking(true);
+    setCombinedTrial(null);
+    setError("");
+    const timeout = setTimeout(() => controller.abort(), 45000);
+    try {
+      const res = await fetch(BASE + "/api/public/cj/basket/combined-freight-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          destination: items[0].destination,
+          postcode: postcode.trim(),
+          items: items.map(item => ({
+            variantId: item.variantId,
+            quantity: item.quantity,
+            shippingMethod: item.shippingMethod
+          }))
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.success !== true) {
+        throw new Error(data.error || "Combined freight trial unavailable.");
+      }
+      if (data.previewOnly !== true || data.paymentAllowed !== false ||
+          data.readyForPayment !== false || data.finalCustomerPayablePence !== null ||
+          data.finalRetailTaxVerified !== false ||
+          data.combinedFreightVerified !== false ||
+          data.parcelConsolidationConfirmed !== false ||
+          data.stripePaymentIntentCreated !== false ||
+          data.supplierOrderCreated !== false ||
+          data.currency !== "GBP" ||
+          !/^(0|[1-9]\\d*)\\.\\d{2}$/.test(data.estimatedTotalGBP)) {
+        throw new Error("Invalid combined CJ freight response.");
+      }
+      if (!controller.signal.aborted) setCombinedTrial(data);
+    } catch (error) {
+      if (requestRef.current === controller) {
+        setError(controller.signal.aborted
+          ? "Combined CJ freight request timed out."
+          : error.message);
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setCombinedWorking(false);
+      }
+    }
+  }
+
   function remove(id) {
     if (requestRef.current) requestRef.current.abort();
     setServerEstimate(null);
+    setCombinedTrial(null);
     setError("");
     removePublicCJBasketItem(id);
     setItems(readPublicCJBasket());
@@ -167,6 +226,7 @@ export default function CJPublicBasket() {
                 if (requestRef.current) requestRef.current.abort();
                 setPostcode(event.target.value.toUpperCase());
                 setServerEstimate(null);
+                setCombinedTrial(null);
                 setError("");
               }}
               style={{ padding: 10, maxWidth: "100%" }}
@@ -191,6 +251,34 @@ export default function CJPublicBasket() {
               <h2>Server-refreshed estimate: £{serverEstimate.estimatedTotalGBP}</h2>
               <p>{serverEstimate.message}</p>
               <p>Checked: {new Date(serverEstimate.checkedAt).toLocaleString("en-GB")}</p>
+            </section>
+          )}
+          {serverEstimate && items.length >= 2 && (
+            <section aria-label="Combined CJ freight trial">
+              <h3>Combined CJ delivery trial</h3>
+              <p>
+                Optional comparison using one CJ freight request for the whole
+                basket. Items must share a shipping method. This does not
+                establish a single parcel, DDP coverage or a final price.
+              </p>
+              <button type="button"
+                disabled={combinedWorking || working}
+                onClick={checkCombinedFreight}>
+                {combinedWorking ? "Checking combined delivery..." :
+                  "Estimate combined CJ delivery"}
+              </button>
+              {combinedTrial && (
+                <div role="status">
+                  <p><strong>Combined CJ trial estimate:
+                    £{combinedTrial.estimatedTotalGBP}</strong></p>
+                  <p>Shipping: {combinedTrial.shippingMethod}</p>
+                  <p>{combinedTrial.message}</p>
+                  <p>
+                    Stripe sandbox continues to use independent per-item
+                    estimates. This trial is not used for payment.
+                  </p>
+                </div>
+              )}
             </section>
           )}
           <p>
