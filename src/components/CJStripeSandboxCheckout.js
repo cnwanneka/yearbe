@@ -9,7 +9,7 @@ const PK = process.env.REACT_APP_STRIPE_KEY || "";
 const stripePromise = PK.startsWith("pk_test_") ? loadStripe(PK) : null;
 const API = "http://localhost:3001/api/cj/stripe-sandbox";
 
-function SandboxCard({ items, destination, postcode }) {
+function SandboxCard({ items = [], destination = "GB", postcode = "", diagnostic = false }) {
   const stripe = useStripe();
   const elements = useElements();
   const busyRef = useRef(false);
@@ -29,10 +29,10 @@ function SandboxCard({ items, destination, postcode }) {
 
     try {
       const checkoutId = crypto.randomUUID();
-      const response = await fetch(API + "/prepare", {
+      const response = await fetch(API + (diagnostic ? "/connection-test/prepare" : "/prepare"), {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
+        body: JSON.stringify(diagnostic ? { checkoutId } : {
           checkoutId,
           destination,
           postcode: postcode.trim(),
@@ -55,6 +55,7 @@ function SandboxCard({ items, destination, postcode }) {
         data.finalRetailTaxVerified !== false ||
         data.currency !== "GBP" || data.checkoutId !== checkoutId ||
         !Number.isSafeInteger(data.amountPence) || data.amountPence < 1 ||
+        (diagnostic && (data.amountPence !== 100 || data.estimatedTotalGBP !== "1.00")) ||
         typeof data.clientSecret !== "string" || !data.clientSecret.startsWith("pi_") ||
         typeof data.intentId !== "string" || !data.intentId.startsWith("pi_")
       ) {
@@ -98,11 +99,11 @@ function SandboxCard({ items, destination, postcode }) {
 
   return (
     <section style={{ border: "1px solid #bbb", padding: 18, marginTop: 24 }}>
-      <h2>Stripe test-card authorisation (local development only)</h2>
+      <h2>{diagnostic ? "Stripe £1.00 connection test" : "Stripe test-card authorisation (local development only)"}</h2>
       <p>
-        This simulates authorising a card against a fresh server-calculated
-        CJ estimate. It is not a final customer price. No money is captured,
-        no order is placed with CJ and the basket is not cleared.
+        {diagnostic
+          ? "This fixed £1.00 Stripe TEST authorisation does not require CJ inventory, prices or shipping. The server cancels it after verification. It is not a purchase."
+          : "This simulates authorising a card against a fresh server-calculated CJ estimate. It is not a final customer price. No money is captured, no order is placed with CJ and the basket is not cleared."}
       </p>
       <p>Stripe test card: 4242 4242 4242 4242; use any future expiry and any CVC.</p>
       {result ? (
@@ -116,7 +117,9 @@ function SandboxCard({ items, destination, postcode }) {
             <CardElement options={{ hidePostalCode: true }} />
           </div>
           <button type="submit" disabled={!stripe || working}>
-            {working ? "Running Stripe TEST..." : "Authorise test card (no capture)"}
+            {working ? "Running Stripe TEST..." : diagnostic
+              ? "Run £1.00 connection test (no capture)"
+              : "Authorise test card (no capture)"}
           </button>
         </form>
       )}
