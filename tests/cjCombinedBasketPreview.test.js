@@ -1,0 +1,84 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { combinedBasketPreview } = require("../services/cjCombinedBasketPreview");
+
+function fixture() {
+  const now = new Date().toISOString();
+  const row = id => ({
+    id, cj_variant_id: "VID-" + id, cost_gbp: "10.00",
+    usd_to_gbp_rate: "0.77",
+    warehouse_inventory: [{
+      countryCode: "CN", verifiedWarehouse: 2,
+      cjInventory: 0, factoryInventory: 100, totalInventory: 100
+    }],
+    stock_checked_at: now, cost_gbp_updated_at: now,
+    variant_availability_state: "found",
+    variant_availability_checked_at: now,
+    status: "draft", availability_state: "found",
+    availability_checked_at: now, variants_synced_at: now,
+    inventory_synced_at: now
+  });
+  const calls = [];
+  const dbPool = {
+    query: async (sql, params) => {
+      calls.push({ type: "database", params });
+      return { rows: [row(1), row(2)] };
+    }
+  };
+  const requester = async (endpoint, method, payload) => {
+    calls.push({ type: "CJ", endpoint, method, payload });
+    return [{ logisticName: "CJPacket Ordinary", totalPostageFee: 10,
+      logisticAging: "4-9" }];
+  };
+  const input = {
+    items: [
+      { variantId: 1, quantity: 1, shippingMethod: "CJPacket Ordinary" },
+      { variantId: 2, quantity: 1, shippingMethod: "CJPacket Ordinary" }
+    ],
+    destination: "GB", postcode: "SL1 1AA",
+    dbPool, requester
+  };
+  return { input, calls };
+}
+
+test("one supplier request includes both variants and never approves payment", async () => {
+  const { input, calls } = fixture();
+  const result = await combinedBasketPreview(input);
+  const cj = calls.filter(c => c.type === "CJ");
+  assert.equal(cj.length, 1);
+  assert.deepEqual(cj[0].payload.products, [
+    { vid: "VID-1", quantity: 1 },
+    { vid: "VID-2", quantity: 1 }
+  ]);
+  assert.equal(result.estimatedTotalGBP, "43.33");
+  assert.equal(result.combinedFreightVerified, false);
+  assert.equal(result.parcelConsolidationConfirmed, false);
+  assert.equal(result.paymentAllowed, false);
+  assert.equal(result.finalCustomerPayablePence, null);
+  assert.equal(result.supplierOrderCreated, false);
+});
+
+test("mixed shipping methods are rejected before any supplier call", async () => {
+  const { input, calls } = fixture();
+  input.items[1].shippingMethod = "Some Other Route";
+  await assert.rejects(combinedBasketPreview(input), /same shipping method|sharing a shipping method/);
+  assert.equal(calls.length, 0);
+});
+
+test("missing combined freight fee cannot be priced at zero", async () => {
+  const { input } = fixture();
+  input.requester = async () => [
+    { logisticName: "CJPacket Ordinary", logisticPrice: null }
+  ];
+  await assert.rejects(combinedBasketPreview(input), /no valid fee/);
+});
+
+test("unavailable full-basket method cannot be silently substituted", async () => {
+  const { input } = fixture();
+  input.requester = async () => [
+    { logisticName: "Other Service", totalPostageFee: 1 }
+  ];
+  await assert.rejects(combinedBasketPreview(input), /shipping method unavailable/);
+});
