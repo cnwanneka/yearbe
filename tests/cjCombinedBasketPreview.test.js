@@ -82,3 +82,26 @@ test("unavailable full-basket method cannot be silently substituted", async () =
   ];
   await assert.rejects(combinedBasketPreview(input), /shipping method unavailable/);
 });
+
+test("small USD to GBP reference-rate differences do not block a combined quote", async () => {
+  const { input } = fixture();
+  input.dbPool.query = async () => {
+    const now = new Date().toISOString();
+    const base = id => ({
+      id, cj_variant_id: "VID-" + id, cost_gbp: "10.00",
+      usd_to_gbp_rate: id === 1 ? "0.76937" : "0.76938",
+      warehouse_inventory: [{ countryCode: "CN", verifiedWarehouse: 2,
+        cjInventory: 0, factoryInventory: 100, totalInventory: 100 }],
+      stock_checked_at: now, cost_gbp_updated_at: now,
+      variant_availability_state: "found",
+      variant_availability_checked_at: now,
+      status: "draft", availability_state: "found",
+      availability_checked_at: now, variants_synced_at: now,
+      inventory_synced_at: now
+    });
+    return { rows: [base(1), base(2)] };
+  };
+  const result = await combinedBasketPreview(input);
+  assert.equal(result.previewOnly, true);
+  assert.equal(result.paymentAllowed, false);
+});
