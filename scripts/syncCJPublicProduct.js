@@ -65,16 +65,18 @@ function sumQuantities(rows, field) {
   return n;
 }
 
+// CJ documents verifiedWarehouse 1 = verified, 2 = unverified.
+// This field is only preserved as supplier evidence; it never authorises payment.
 function validatedInventory(entries) {
   if (!Array.isArray(entries) || !entries.length || entries.length > 100) {
     throw new Error("CJ warehouse inventory missing or oversized");
   }
   for (const row of entries) {
-    if (!row || typeof row !== "object" ||
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
         typeof row.countryCode !== "string" ||
         !/^[A-Za-z]{2}$/.test(row.countryCode) ||
         (row.verifiedWarehouse != null &&
-         ![0, 1, "0", "1"].includes(row.verifiedWarehouse))) {
+         ![1, 2, "1", "2"].includes(row.verifiedWarehouse))) {
       throw new Error("Unrecognised CJ warehouse inventory row");
     }
     for (const k of ["cjInventory", "factoryInventory", "totalInventory"]) {
