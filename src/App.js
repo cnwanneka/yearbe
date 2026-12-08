@@ -23,6 +23,7 @@ import CJProductDetail from "./components/CJProductDetail";
 import CJPublicCatalogue from "./components/CJPublicCatalogue";
 import CJPublicProductDetail from "./components/CJPublicProductDetail";
 import CJPublicBasket from "./components/CJPublicBasket";
+import CJStripeSandboxDiagnostic from "./components/CJStripeSandboxDiagnostic";
 
 const stripeKey = process.env.REACT_APP_STRIPE_KEY;
 const stripePromise = stripeKey ? loadStripe(stripeKey) : null;
@@ -49,6 +50,7 @@ function App() {
               {/* Existing private/local CJ development workflow unchanged. */}
               {process.env.NODE_ENV === "development" && (
                 <>
+                  <Route path="/cj-stripe-test" element={<CJStripeSandboxDiagnostic />} />
                   <Route path="/cj-catalogue" element={<CJCatalogue />} />
                   <Route path="/cj-catalogue/:id" element={<CJProductDetail />} />
                 </>
