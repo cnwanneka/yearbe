@@ -164,6 +164,59 @@ router.post("/prepare", async (req, res) => {
   }
 });
 
+// Independent Stripe connection check. Uses an exact fixed £1.00 TEST
+// authorisation so it can be exercised with no CJ product or warehouse stock.
+// No browser-supplied amount, no catalogue lookup and no supplier order.
+router.post("/connection-test/prepare", async (req, res) => {
+  const body = req.body;
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).length !== 1 || !UUID.test(body.checkoutId || "")) {
+    return res.status(400).json({
+      success: false, error: "Invalid Stripe connection-test reference."
+    });
+  }
+  try {
+    const checkoutId = body.checkoutId.toLowerCase();
+    const intent = await stripe.paymentIntents.create({
+      amount: 100,
+      currency: "gbp",
+      payment_method_types: ["card"],
+      capture_method: "manual",
+      description: "Yearbe CJ local Stripe connection test only - NOT a sale",
+      metadata: {
+        source: "yearbe_cj_sandbox",
+        checkout_id: checkoutId,
+        purpose: "independent_connection_test"
+      }
+    }, {
+      idempotencyKey: "yearbe-cj-connection-" + checkoutId
+    });
+    if (intent.livemode !== false || intent.amount !== 100 ||
+        intent.currency !== "gbp" || intent.capture_method !== "manual" ||
+        intent.metadata?.source !== "yearbe_cj_sandbox" ||
+        intent.metadata?.checkout_id !== checkoutId ||
+        intent.metadata?.purpose !== "independent_connection_test" ||
+        !intent.client_secret) {
+      throw new Error("Stripe connection-test intent verification failed.");
+    }
+    return res.json({
+      success: true, sandboxOnly: true, livemode: false,
+      paymentAllowed: false, supplierOrderCreated: false,
+      captureMethod: "manual", checkoutId,
+      intentId: intent.id, clientSecret: intent.client_secret,
+      amountPence: 100, currency: "GBP", estimatedTotalGBP: "1.00",
+      combinedFreightVerified: false, finalRetailTaxVerified: false,
+      message: "TEST MODE ONLY: fixed £1 authorisation, automatically cancelled after status verification. No CJ quote, sale or fulfilment."
+    });
+  } catch (error) {
+    console.error("CJ Stripe connection test failed:", error.message);
+    return res.status(503).json({
+      success: false,
+      error: "Stripe connection test unavailable. Check your Stripe test keys and local backend."
+    });
+  }
+});
+
 router.post("/status", async (req, res) => {
   const {intentId, checkoutId} = req.body || {};
   if (!/^pi_[A-Za-z0-9]+$/.test(intentId || "") || !UUID.test(checkoutId || "")) {
