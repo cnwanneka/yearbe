@@ -105,3 +105,15 @@ test("small USD to GBP reference-rate differences do not block a combined quote"
   assert.equal(result.previewOnly, true);
   assert.equal(result.paymentAllowed, false);
 });
+
+test("CJ freight response wrapped in a data array is accepted", async () => {
+  const { input } = fixture();
+  input.requester = async () => ({
+    code: 200, result: true,
+    data: [{ logisticName: "CJPacket Ordinary", totalPostageFee: 10 }]
+  });
+  const result = await combinedBasketPreview(input);
+  assert.equal(result.estimatedTotalGBP, "43.03");
+  assert.equal(result.paymentAllowed, false);
+  assert.equal(result.combinedFreightVerified, false);
+});
